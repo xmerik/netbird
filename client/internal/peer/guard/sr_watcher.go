@@ -87,6 +87,18 @@ func (w *SRWatcher) RemoveListener(listenerChan chan struct{}) {
 	close(listenerChan)
 }
 
+// NotifyNetworkChanged wakes every guard listener as if a signal or relay
+// reconnect had been observed, resetting their reconnect backoff so peers that
+// are not fully connected retry immediately. Used by the mobile RenewNetwork
+// path when the platform reports a default-network change; unlike the internal
+// handlers it is not gated on signal readiness, because right after a network
+// switch the signal client may be momentarily unready and the guards' own
+// retry/backoff handles that.
+func (w *SRWatcher) NotifyNetworkChanged() {
+	log.Infof("platform reported network change")
+	w.notify()
+}
+
 func (w *SRWatcher) onICEChanged() {
 	if !w.signalClient.Ready() {
 		return

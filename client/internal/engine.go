@@ -2340,6 +2340,43 @@ func (e *Engine) RunHealthProbes(ctx context.Context, waitForResult bool) bool {
 	return allHealthy
 }
 
+// RenewNetwork handles a platform-reported default-network change (e.g. an Android
+// wifi<->cellular switch) without a full engine restart. It drops each open peer's
+// ICE agent so the guards renegotiate over the new network — rotating ICE sessions
+// while keeping the WireGuard device, its sessions, and the management/signal/relay
+// connections — wakes the reconnect guards of not-fully-connected peers, and kicks
+// the health probes so a dead management transport reconnects promptly instead of
+// waiting for its keepalive timeouts. If the control plane turns out to be
+// unreachable for a long time, the existing stream-failure handling still escalates
+// to a full client restart on its own.
+func (e *Engine) RenewNetwork() error {
+	e.syncMsgMux.Lock()
+	if e.ctx.Err() != nil {
+		e.syncMsgMux.Unlock()
+		return fmt.Errorf("engine is stopping: %w", e.ctx.Err())
+	}
+	srWatcher := e.srWatcher
+	e.syncMsgMux.Unlock()
+
+	log.Infof("renewing network: renegotiating peer connections after network change")
+
+	for _, peerKey := range e.peerStore.PeersPubKey() {
+		conn, ok := e.peerStore.PeerConn(peerKey)
+		if !ok {
+			continue
+		}
+		conn.RenegotiateOnNetworkChange()
+	}
+
+	if srWatcher != nil {
+		srWatcher.NotifyNetworkChanged()
+	}
+
+	go e.RunHealthProbes(e.ctx, false)
+
+	return nil
+}
+
 // triggerClientRestart triggers a full client restart by cancelling the client context.
 // Note: This does NOT just restart the engine - it cancels the entire client context,
 // which causes the connect client's retry loop to create a completely new engine.

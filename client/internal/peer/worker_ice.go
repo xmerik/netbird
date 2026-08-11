@@ -212,6 +212,28 @@ func (w *WorkerICE) Close() {
 	w.agent = nil
 }
 
+// DropForRenegotiation closes the current ICE agent without detaching it from the
+// worker, so the OnConnectionStateChange handler runs the regular closeAgent path:
+// that rotates the local session ID (forcing the remote peer to treat the next offer
+// as a new session instead of skipping it) and notifies the conn about the
+// disconnect, which lets the guard renegotiate immediately. Used when the platform
+// reports a network change that invalidates the gathered candidates while the agent
+// may still believe it is connected.
+func (w *WorkerICE) DropForRenegotiation() {
+	w.muxAgent.Lock()
+	agent := w.agent
+	w.muxAgent.Unlock()
+
+	if agent == nil {
+		return
+	}
+
+	w.log.Infof("dropping ICE agent to renegotiate after network change")
+	if err := agent.Close(); err != nil {
+		w.log.Warnf("failed to close ICE agent for renegotiation: %s", err)
+	}
+}
+
 func (w *WorkerICE) reCreateAgent(dialerCancel context.CancelFunc, candidates []ice.CandidateType) (*icemaker.ThreadSafeAgent, error) {
 	w.portForwardAttempted = false
 

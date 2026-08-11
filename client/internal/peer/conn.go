@@ -677,6 +677,27 @@ func (conn *Conn) onGuardEvent() {
 	}
 }
 
+// RenegotiateOnNetworkChange drops the current ICE agent so the normal disconnect
+// handling rotates the ICE session and the guard renegotiates over the new network.
+// The WireGuard session, the relay fallback and the control-plane connections are
+// left untouched: if a relay connection is available the conn fails over to it while
+// the new ICE session forms. No-op for closed conns and in force-relay mode (where
+// no ICE worker exists).
+func (conn *Conn) RenegotiateOnNetworkChange() {
+	conn.mu.Lock()
+	if !conn.opened || conn.ctx.Err() != nil {
+		conn.mu.Unlock()
+		return
+	}
+	workerICE := conn.workerICE
+	conn.mu.Unlock()
+
+	if workerICE == nil {
+		return
+	}
+	workerICE.DropForRenegotiation()
+}
+
 func (conn *Conn) onWGDisconnected(watcherCtx context.Context) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()

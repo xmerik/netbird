@@ -273,6 +273,24 @@ func (c *Client) RenewTun(fd int) error {
 	return e.RenewTun(fd)
 }
 
+// RenewNetwork asks the running engine to renegotiate peer connections and
+// re-probe the control plane after a platform-reported network change, without
+// tearing down the engine, the TUN device or the WireGuard sessions. The caller
+// should fall back to a full engine restart if this returns an error.
+func (c *Client) RenewNetwork() error {
+	cc := c.getConnectClient()
+	if cc == nil {
+		return fmt.Errorf("engine not running")
+	}
+
+	e := cc.Engine()
+	if e == nil {
+		return fmt.Errorf("engine not initialized")
+	}
+
+	return e.RenewNetwork()
+}
+
 func (c *Client) GetTunSettings() (*TunSettings, error) {
 	cc := c.getConnectClient()
 	if cc == nil {
