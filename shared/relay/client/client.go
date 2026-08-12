@@ -176,7 +176,12 @@ type Client struct {
 	conns            map[messages.PeerID]*connContainer
 	earlyMsgs        *earlyMsgBuffer
 	serviceIsRunning bool
-	mu               sync.Mutex // protect serviceIsRunning and conns
+	// internallyStoppedFlag belongs to the currently running read loop. It is
+	// replaced on every Connect and lets deliberate teardowns (healthcheck
+	// timeout, network change) mark themselves so the read loop does not log the
+	// resulting read error as a failure.
+	internallyStoppedFlag *internalStopFlag
+	mu                    sync.Mutex // protect serviceIsRunning, conns and internallyStoppedFlag
 	readLoopMutex    sync.Mutex
 	wgReadLoop       sync.WaitGroup
 	instanceURL      *RelayAddr
@@ -284,6 +289,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.serviceIsRunning = true
 
 	internallyStoppedFlag := newInternalStopFlag()
+	c.internallyStoppedFlag = internallyStoppedFlag
 	hc := healthcheck.NewReceiver(c.log)
 	go c.listenForStopEvents(ctx, hc, c.relayConn, internallyStoppedFlag)
 
@@ -404,6 +410,46 @@ func (c *Client) Ready() bool {
 // Close closes the connection to the relay server and all connections to other peers.
 func (c *Client) Close() error {
 	return c.close(true)
+}
+
+// LocalAddr returns the local address of the underlying relay connection, or nil
+// when the client is not connected. Used to detect that the socket is bound to an
+// interface that no longer exists after a network change.
+func (c *Client) LocalAddr() net.Addr {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !c.serviceIsRunning || c.relayConn == nil {
+		return nil
+	}
+	return c.relayConn.LocalAddr()
+}
+
+// CloseForNetworkChange tears down the underlying socket so the read loop exits and
+// reports a disconnect, which makes the manager reconnect over the new network. It
+// mirrors what the healthcheck timeout does, only without waiting out the heartbeat
+// window first: the flag marks the teardown as deliberate so the read error is not
+// logged as a failure, and closing the socket — rather than calling close() directly —
+// keeps the regular readLoop teardown path (peer conns closed, listeners notified) as
+// the single place that handles a dropped relay connection.
+// Reports whether a live connection was actually closed.
+func (c *Client) CloseForNetworkChange() bool {
+	c.mu.Lock()
+	if !c.serviceIsRunning || c.relayConn == nil {
+		c.mu.Unlock()
+		return false
+	}
+	conn := c.relayConn
+	if c.internallyStoppedFlag != nil {
+		c.internallyStoppedFlag.set()
+	}
+	c.mu.Unlock()
+
+	c.log.Infof("closing relay connection after network change")
+	if err := conn.Close(); err != nil {
+		c.log.Warnf("failed to close relay connection after network change: %s", err)
+	}
+	return true
 }
 
 func (c *Client) connect(ctx context.Context) (*RelayAddr, error) {

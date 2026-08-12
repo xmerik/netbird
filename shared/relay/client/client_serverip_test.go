@@ -231,9 +231,11 @@ func (a staticAddr) String() string  { return a.s }
 type stubConn struct {
 	net.Conn
 	remote net.Addr
+	local  net.Addr
 }
 
 func (s stubConn) RemoteAddr() net.Addr { return s.remote }
+func (s stubConn) LocalAddr() net.Addr  { return s.local }
 
 func TestClient_ConnectedIPParsesRemoteAddr(t *testing.T) {
 	tests := []struct {

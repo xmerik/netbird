@@ -2356,6 +2356,7 @@ func (e *Engine) RenewNetwork() error {
 		return fmt.Errorf("engine is stopping: %w", e.ctx.Err())
 	}
 	srWatcher := e.srWatcher
+	relayManager := e.relayManager
 	e.syncMsgMux.Unlock()
 
 	log.Infof("renewing network: renegotiating peer connections after network change")
@@ -2366,6 +2367,13 @@ func (e *Engine) RenewNetwork() error {
 			continue
 		}
 		conn.RenegotiateOnNetworkChange()
+	}
+
+	// Drop relay sockets stranded on the old interface. Done before waking the
+	// guards so a peer falling back to relay while its ICE session reforms does
+	// not pick a connection that is about to be torn down.
+	if relayManager != nil {
+		relayManager.NotifyNetworkChanged()
 	}
 
 	if srWatcher != nil {
