@@ -218,7 +218,7 @@ func (p *PKCEAuthorizationFlow) WaitToken(ctx context.Context, info AuthFlowInfo
 		return TokenInfo{}, fmt.Errorf("failed to parse redirect URL: %v", err)
 	}
 
-	server := &http.Server{Addr: callbackListenAddr(parsedURL.Port())}
+	server := &http.Server{Addr: callbackListenAddr(parsedURL.Hostname(), parsedURL.Port())}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -394,7 +394,7 @@ func isRedirectURLPortUsed(redirectURL string, excludedRanges []excludedPortRang
 		return true
 	}
 
-	if !canBindCallbackPort(port) {
+	if !canBindCallbackPort(parsedURL.Hostname(), port) {
 		return true
 	}
 
@@ -404,8 +404,8 @@ func isRedirectURLPortUsed(redirectURL string, excludedRanges []excludedPortRang
 // canBindCallbackPort probes the port with the bind the callback server makes. A dial alone
 // misses a port held by a socket that is not listening, such as an outbound connection that
 // got it as its ephemeral local port.
-func canBindCallbackPort(port string) bool {
-	listener, err := net.Listen("tcp", callbackListenAddr(port))
+func canBindCallbackPort(host, port string) bool {
+	listener, err := net.Listen("tcp", callbackListenAddr(host, port))
 	if err != nil {
 		log.Infof("pkce flow: callback port %s is unavailable, skipping: %v", port, err)
 		return false
@@ -416,8 +416,13 @@ func canBindCallbackPort(port string) bool {
 	return true
 }
 
-func callbackListenAddr(port string) string {
-	return ":" + port
+// callbackListenAddr binds the redirect host. An empty host or a wildcard would
+// listen on every interface and expose the PKCE callback on the LAN.
+func callbackListenAddr(host, port string) string {
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func isPortListening(host, port string) bool {
