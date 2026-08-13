@@ -296,6 +296,12 @@ type Engine struct {
 	exposeManager *expose.Manager
 
 	sessionWatcher sessionDeadlineWatcher
+
+	// lastRenewNetwork / renewing coalesce platform network-change bursts so
+	// a flapping wifi↔cellular switch cannot drive a reconnect storm. Guarded
+	// by syncMsgMux.
+	lastRenewNetwork time.Time
+	renewing         bool
 }
 
 // sessionDeadlineWatcher is the engine-facing surface of the SSO session
@@ -2340,6 +2346,8 @@ func (e *Engine) RunHealthProbes(ctx context.Context, waitForResult bool) bool {
 	return allHealthy
 }
 
+const renewNetworkMinInterval = 5 * time.Second
+
 // RenewNetwork handles a platform-reported default-network change (e.g. an Android
 // wifi<->cellular switch) without a full engine restart. It drops each open peer's
 // ICE agent so the guards renegotiate over the new network — rotating ICE sessions
@@ -2348,16 +2356,37 @@ func (e *Engine) RunHealthProbes(ctx context.Context, waitForResult bool) bool {
 // the health probes so a dead management transport reconnects promptly instead of
 // waiting for its keepalive timeouts. If the control plane turns out to be
 // unreachable for a long time, the existing stream-failure handling still escalates
-// to a full client restart on its own.
+// to a full client restart on its own. Repeated calls within renewNetworkMinInterval
+// (or while a renewal is already running) are coalesced to avoid a reconnect storm.
 func (e *Engine) RenewNetwork() error {
 	e.syncMsgMux.Lock()
 	if e.ctx.Err() != nil {
 		e.syncMsgMux.Unlock()
 		return fmt.Errorf("engine is stopping: %w", e.ctx.Err())
 	}
+	if e.renewing {
+		e.syncMsgMux.Unlock()
+		log.Debugf("renewing network: already in progress, coalesced")
+		return nil
+	}
+	now := time.Now()
+	if !e.lastRenewNetwork.IsZero() && now.Sub(e.lastRenewNetwork) < renewNetworkMinInterval {
+		elapsed := now.Sub(e.lastRenewNetwork)
+		e.syncMsgMux.Unlock()
+		log.Debugf("renewing network: coalesced, last renewal %s ago", elapsed)
+		return nil
+	}
+	e.renewing = true
+	e.lastRenewNetwork = now
 	srWatcher := e.srWatcher
 	relayManager := e.relayManager
 	e.syncMsgMux.Unlock()
+
+	defer func() {
+		e.syncMsgMux.Lock()
+		e.renewing = false
+		e.syncMsgMux.Unlock()
+	}()
 
 	log.Infof("renewing network: renegotiating peer connections after network change")
 
