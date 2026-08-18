@@ -32,14 +32,26 @@ func (c *Conn) Write(p []byte) (n int, err error) {
 }
 
 func (c *Conn) Read(b []byte) (n int, err error) {
-	m, ok := <-c.messageChan
-	if !ok {
-		return 0, net.ErrClosed
+	payload, free, err := c.ReadMsg()
+	if err != nil {
+		return 0, err
 	}
 
-	n = copy(b, m.Payload)
-	m.Free()
+	n = copy(b, payload)
+	if free != nil {
+		free()
+	}
 	return n, nil
+}
+
+// ReadMsg returns the next relay payload and transfers buffer ownership to the
+// caller, who must invoke free when done.
+func (c *Conn) ReadMsg() (payload []byte, free func(), err error) {
+	m, ok := <-c.messageChan
+	if !ok {
+		return nil, nil, net.ErrClosed
+	}
+	return m.Payload, m.Free, nil
 }
 
 func (c *Conn) Close() error {

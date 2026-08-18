@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"github.com/netbirdio/netbird/client/iface/wgaddr"
 	"github.com/netbirdio/netbird/client/iface/wgbackend"
@@ -474,4 +477,50 @@ func testAddress() wgaddr.Address {
 		IP:      netip.MustParseAddr("100.64.0.1"),
 		Network: netip.MustParsePrefix("100.64.0.0/10"),
 	}
+}
+
+func TestICEBind_receiveRelayedBatches(t *testing.T) {
+	iceBind := setupICEBind(t)
+	ep := &Endpoint{AddrPort: netip.MustParseAddrPort("127.1.0.1:51820")}
+
+	const packets = 4
+	var freed atomic.Int32
+	for i := 0; i < packets; i++ {
+		payload := []byte{byte(i + 1), 0x42}
+		iceBind.ReceiveFromEndpoint(context.Background(), ep, payload, func() { freed.Add(1) })
+	}
+
+	buffs := make([][]byte, packets)
+	for i := range buffs {
+		buffs[i] = make([]byte, 16)
+	}
+	sizes := make([]int, packets)
+	eps := make([]wgbackend.Endpoint, packets)
+
+	got, err := iceBind.receiveRelayed(buffs, sizes, eps)
+	require.NoError(t, err)
+	require.Equal(t, packets, got)
+	require.Equal(t, int32(packets), freed.Load())
+	for i := 0; i < packets; i++ {
+		assert.Equal(t, 2, sizes[i])
+		assert.Equal(t, byte(i+1), buffs[i][0])
+	}
+}
+
+func TestICEBind_ReceiveFromEndpointFreesOnCancel(t *testing.T) {
+	iceBind := setupICEBind(t)
+	close(iceBind.closedChan)
+
+	freed := false
+	iceBind.ReceiveFromEndpoint(context.Background(), &Endpoint{}, []byte("x"), func() { freed = true })
+	assert.True(t, freed)
+}
+
+func TestICEBind_cachedEndpointReused(t *testing.T) {
+	iceBind := setupICEBind(t)
+	ap := netip.MustParseAddrPort("203.0.113.1:51820")
+	a := iceBind.cachedEndpoint(ap)
+	b := iceBind.cachedEndpoint(ap)
+	assert.Same(t, a, b)
+	assert.Equal(t, ap, a.AddrPort)
 }

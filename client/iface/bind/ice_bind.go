@@ -46,7 +46,7 @@ func (rc receiverCreator) CreateReceiverFn(pc wgbackend.BatchReader, conn *net.U
 //
 // ICEBind.endpoints var is a map that stores the connection for each relayed peer. Fake address is just an IP address
 // without port, in the format of 127.1.x.x where x.x is the last two octets of the peer address. We try to avoid to
-// use the port because in the Send function the wgConn.Endpoint the port info is not exported.
+// use the port because in the Send function the wgbackend.Endpoint the port info is not exported.
 type ICEBind struct {
 	*wgbackend.StdNetBind
 
@@ -67,6 +67,9 @@ type ICEBind struct {
 	closed           bool
 	activityRecorder *ActivityRecorder
 
+	endpointCache   map[netip.AddrPort]*wgbackend.StdNetEndpoint
+	endpointCacheMu sync.Mutex
+
 	muUDPMux sync.Mutex
 	udpMux   *udpmux.UniversalUDPMuxDefault
 	ipv4Conn *net.UDPConn
@@ -81,10 +84,11 @@ func NewICEBind(transportNet transport.Net, address wgaddr.Address, mtu uint16) 
 		address:          address,
 		mtu:              mtu,
 		endpoints:        make(map[netip.Addr]net.Conn),
-		recvChan:         make(chan recvMessage, 1),
+		recvChan:         make(chan recvMessage, wgbackend.IdealBatchSize),
 		closedChan:       make(chan struct{}),
 		closed:           true,
 		activityRecorder: NewActivityRecorder(),
+		endpointCache:    make(map[netip.AddrPort]*wgbackend.StdNetEndpoint),
 	}
 
 	rc := receiverCreator{
@@ -134,6 +138,10 @@ func (s *ICEBind) Close() error {
 
 	// The mux is kept: the engine and every peer hold it, and the next Open
 	// points it at the new sockets.
+	s.endpointCacheMu.Lock()
+	s.endpointCache = make(map[netip.AddrPort]*wgbackend.StdNetEndpoint)
+	s.endpointCacheMu.Unlock()
+
 	s.muUDPMux.Lock()
 	s.ipv4Conn = nil
 	s.ipv6Conn = nil
@@ -181,15 +189,26 @@ func (b *ICEBind) RemoveEndpoint(fakeIP netip.Addr, conn net.Conn) {
 	}
 }
 
-func (b *ICEBind) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte) {
+func (b *ICEBind) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte, free func()) {
+	msg := recvMessage{Endpoint: ep, Buffer: buf, Free: free}
 	closedChan := b.currentClosedChan()
-
 	select {
 	case <-closedChan:
+		msg.release()
 		return
 	case <-ctx.Done():
+		msg.release()
 		return
-	case b.recvChan <- recvMessage{ep, buf}:
+	default:
+	}
+	select {
+	case <-closedChan:
+		msg.release()
+		return
+	case <-ctx.Done():
+		msg.release()
+		return
+	case b.recvChan <- msg:
 	}
 }
 
@@ -281,7 +300,7 @@ func (s *ICEBind) createReceiverFn(pc wgbackend.BatchReader, conn *net.UDPConn, 
 				s.activityRecorder.record(addrPort)
 			}
 
-			ep := &wgbackend.StdNetEndpoint{AddrPort: addrPort} // TODO: remove allocation
+			ep := s.cachedEndpoint(addrPort)
 			wgbackend.GetSrcFromControl(msg.OOB[:msg.NN], ep)
 			eps[i] = ep
 		}
@@ -373,6 +392,34 @@ func (s *ICEBind) parseSTUNMessage(raw []byte) (*stun.Message, error) {
 func (c *ICEBind) receiveRelayed(buffs [][]byte, sizes []int, eps []wgbackend.Endpoint) (int, error) {
 	closedChan := c.currentClosedChan()
 
+	n, err := c.takeRelayed(closedChan, buffs, sizes, eps, 0, true)
+	if err != nil {
+		return 0, err
+	}
+	for n < len(buffs) {
+		got, err := c.takeRelayed(closedChan, buffs, sizes, eps, n, false)
+		if err != nil || got == 0 {
+			break
+		}
+		n++
+	}
+	return n, nil
+}
+
+func (c *ICEBind) takeRelayed(closedChan <-chan struct{}, buffs [][]byte, sizes []int, eps []wgbackend.Endpoint, i int, block bool) (int, error) {
+	if block {
+		select {
+		case <-closedChan:
+			return 0, net.ErrClosed
+		case msg, ok := <-c.recvChan:
+			if !ok {
+				return 0, net.ErrClosed
+			}
+			c.deliverRelayed(buffs, sizes, eps, i, msg)
+			return 1, nil
+		}
+	}
+
 	select {
 	case <-closedChan:
 		return 0, net.ErrClosed
@@ -380,18 +427,39 @@ func (c *ICEBind) receiveRelayed(buffs [][]byte, sizes []int, eps []wgbackend.En
 		if !ok {
 			return 0, net.ErrClosed
 		}
-		copy(buffs[0], msg.Buffer)
-		sizes[0] = len(msg.Buffer)
-		eps[0] = wgbackend.Endpoint(msg.Endpoint)
-
-		if isTransportPkg(buffs, sizes[0]) {
-			if ep, ok := eps[0].(*Endpoint); ok {
-				c.activityRecorder.record(ep.AddrPort)
-			}
-		}
-
+		c.deliverRelayed(buffs, sizes, eps, i, msg)
 		return 1, nil
+	default:
+		return 0, nil
 	}
+}
+
+func (c *ICEBind) deliverRelayed(buffs [][]byte, sizes []int, eps []wgbackend.Endpoint, i int, msg recvMessage) {
+	n := copy(buffs[i], msg.Buffer)
+	sizes[i] = n
+	eps[i] = wgbackend.Endpoint(msg.Endpoint)
+	msg.release()
+
+	if isTransportPkg(buffs[i:i+1], sizes[i]) {
+		if ep, ok := eps[i].(*Endpoint); ok {
+			c.activityRecorder.record(ep.AddrPort)
+		}
+	}
+}
+
+func (s *ICEBind) cachedEndpoint(addrPort netip.AddrPort) *wgbackend.StdNetEndpoint {
+	s.endpointCacheMu.Lock()
+	defer s.endpointCacheMu.Unlock()
+	if s.endpointCache == nil {
+		s.endpointCache = make(map[netip.AddrPort]*wgbackend.StdNetEndpoint)
+	}
+	ep, ok := s.endpointCache[addrPort]
+	if ok {
+		return ep
+	}
+	ep = &wgbackend.StdNetEndpoint{AddrPort: addrPort}
+	s.endpointCache[addrPort] = ep
+	return ep
 }
 
 func getMessages(msgsPool *sync.Pool) *[]ipv6.Message {
