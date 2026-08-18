@@ -62,7 +62,12 @@ type Msg struct {
 }
 
 func (m *Msg) Free() {
+	if m.bufPool == nil || m.bufPtr == nil {
+		return
+	}
 	m.bufPool.Put(m.bufPtr)
+	m.bufPtr = nil
+	m.Payload = nil
 }
 
 // connContainer is a container for the connection to the peer. It is responsible for managing the messages from the
@@ -170,7 +175,8 @@ type Client struct {
 	authTokenStore *auth.TokenStore
 	hashedID       messages.PeerID
 
-	bufPool *sync.Pool
+	bufPool      *sync.Pool
+	writeBufPool *sync.Pool
 
 	relayConn        net.Conn
 	conns            map[messages.PeerID]*connContainer
@@ -181,7 +187,7 @@ type Client struct {
 	// timeout, network change) mark themselves so the read loop does not log the
 	// resulting read error as a failure.
 	internallyStoppedFlag *internalStopFlag
-	mu                    sync.Mutex // protect serviceIsRunning, conns and internallyStoppedFlag
+	mu                    sync.RWMutex // protect serviceIsRunning, conns and internallyStoppedFlag
 	readLoopMutex    sync.Mutex
 	wgReadLoop       sync.WaitGroup
 	instanceURL      *RelayAddr
@@ -215,8 +221,8 @@ type Client struct {
 // Transport returns the negotiated relay transport of the current connection,
 // or an empty string when not connected.
 func (c *Client) Transport() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.transport
 }
 
@@ -248,6 +254,12 @@ func NewClientWithServerIP(serverURL string, serverIP netip.Addr, authTokenStore
 		bufPool: &sync.Pool{
 			New: func() any {
 				buf := make([]byte, bufferSize)
+				return &buf
+			},
+		},
+		writeBufPool: &sync.Pool{
+			New: func() any {
+				buf := make([]byte, 0, bufferSize)
 				return &buf
 			},
 		},
@@ -374,9 +386,9 @@ func (c *Client) ServerInstanceURL() (string, error) {
 // extracted from the underlying socket's RemoteAddr. Zero value if not
 // connected or if the address is not an IP literal.
 func (c *Client) ConnectedIP() netip.Addr {
-	c.mu.Lock()
+	c.mu.RLock()
 	conn := c.relayConn
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if conn == nil {
 		return netip.Addr{}
 	}
@@ -396,14 +408,14 @@ func (c *Client) SetOnDisconnectListener(fn func(string)) {
 
 // HasConns returns true if there are connections.
 func (c *Client) HasConns() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return len(c.conns) > 0
 }
 
 func (c *Client) Ready() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.serviceIsRunning
 }
 
@@ -416,8 +428,8 @@ func (c *Client) Close() error {
 // when the client is not connected. Used to detect that the socket is bound to an
 // interface that no longer exists after a network change.
 func (c *Client) LocalAddr() net.Addr {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 
 	if !c.serviceIsRunning || c.relayConn == nil {
 		return nil
@@ -700,15 +712,15 @@ func (c *Client) handleTransportMsg(buf []byte, bufPtr *[]byte, internallyStoppe
 		return true
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
 	if !c.serviceIsRunning {
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		c.bufPool.Put(bufPtr)
 		return false
 	}
 	container, ok := c.conns[*peerID]
 	earlyBuf := c.earlyMsgs
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if !ok {
 		msg := Msg{
 			bufPool: c.bufPool,
@@ -733,9 +745,9 @@ func (c *Client) handleTransportMsg(buf []byte, bufPtr *[]byte, internallyStoppe
 }
 
 func (c *Client) writeTo(containerRef *connContainer, dstID messages.PeerID, payload []byte) (int, error) {
-	c.mu.Lock()
+	c.mu.RLock()
 	current, ok := c.conns[dstID]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if !ok {
 		return 0, net.ErrClosed
 	}
@@ -744,16 +756,19 @@ func (c *Client) writeTo(containerRef *connContainer, dstID messages.PeerID, pay
 		return 0, net.ErrClosed
 	}
 
-	// todo: use buffer pool instead of create new transport msg.
-	msg, err := messages.MarshalTransportMsg(dstID, payload)
+	bufPtr := c.writeBufPool.Get().(*[]byte)
+	msg, err := messages.MarshalTransportMsgTo(*bufPtr, dstID, payload)
 	if err != nil {
+		c.writeBufPool.Put(bufPtr)
 		c.log.Errorf("failed to marshal transport message: %s", err)
 		return 0, err
 	}
 
-	// the write always return with 0 length because the underling does not support the size feedback.
 	conn := c.relayConn
 	_, err = conn.Write(msg)
+
+	*bufPtr = msg[:0]
+	c.writeBufPool.Put(bufPtr)
 	if err != nil {
 		if errors.Is(err, netErr.ErrDatagramTooLarge) {
 			c.onDatagramTooLarge(conn, err)

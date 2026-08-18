@@ -219,13 +219,24 @@ func MarshalCloseMsg() []byte {
 // The transport message is used to exchange data between peers. The message contains the data to be exchanged and the
 // destination peer hashed ID.
 func MarshalTransportMsg(peerID PeerID, payload []byte) ([]byte, error) {
-	// todo validate size
-	msg := make([]byte, headerTotalSizeTransport+len(payload))
-	msg[0] = byte(CurrentProtocolVersion)
-	msg[1] = byte(MsgTypeTransport)
-	copy(msg[sizeOfProtoHeader:], peerID[:])
-	copy(msg[sizeOfProtoHeader+peerIDSize:], payload)
-	return msg, nil
+	return MarshalTransportMsgTo(nil, peerID, payload)
+}
+
+// MarshalTransportMsgTo writes a transport message into dst, growing it if
+// needed, and returns the filled slice. Callers can pool dst to avoid
+// per-packet allocations.
+func MarshalTransportMsgTo(dst []byte, peerID PeerID, payload []byte) ([]byte, error) {
+	need := headerTotalSizeTransport + len(payload)
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	dst[0] = byte(CurrentProtocolVersion)
+	dst[1] = byte(MsgTypeTransport)
+	copy(dst[sizeOfProtoHeader:], peerID[:])
+	copy(dst[headerTotalSizeTransport:], payload)
+	return dst, nil
 }
 
 // UnmarshalTransportMsg extracts the peerID and the payload from the transport message.
