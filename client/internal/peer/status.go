@@ -29,6 +29,7 @@ import (
 )
 
 const eventQueueSize = 10
+const wgStatsTTL = time.Second
 
 type ResolvedDomainInfo struct {
 	Prefixes     []netip.Prefix
@@ -250,6 +251,8 @@ type Status struct {
 
 	routeIDLookup routeIDLookup
 	wgIface       WGIfaceStatus
+
+	wgStatsRefreshed time.Time
 }
 
 // NewRecorder returns a new Status instance
@@ -1469,6 +1472,10 @@ func (d *Status) RefreshWireGuardStats() error {
 		return nil // silently skip if interface not set
 	}
 
+	if !d.wgStatsRefreshed.IsZero() && time.Since(d.wgStatsRefreshed) < wgStatsTTL {
+		return nil
+	}
+
 	stats, err := d.wgIface.FullStats()
 	if err != nil {
 		return fmt.Errorf("get wireguard stats: %w", err)
@@ -1487,6 +1494,7 @@ func (d *Status) RefreshWireGuardStats() error {
 		d.peers[peerStats.PublicKey] = peerState
 	}
 
+	d.wgStatsRefreshed = time.Now()
 	return nil
 }
 

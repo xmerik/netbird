@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/netbirdio/netbird/client/iface/configurer"
 )
 
 func TestAddPeer(t *testing.T) {
@@ -371,4 +374,38 @@ func TestMarkServerStateDoesNotNotifyWhenUnchanged(t *testing.T) {
 	require.True(t, notified(ch), "disconnect should notify")
 	status.MarkManagementDisconnected(err)
 	assert.False(t, notified(ch), "redundant disconnect should not notify")
+}
+
+type countingWGIface struct {
+	calls atomic.Int32
+}
+
+func (c *countingWGIface) FullStats() (*configurer.Stats, error) {
+	n := c.calls.Add(1)
+	return &configurer.Stats{
+		Peers: []configurer.Peer{{
+			PublicKey: "abc",
+			RxBytes:   int64(n),
+			TxBytes:   int64(n),
+		}},
+	}, nil
+}
+
+func TestRefreshWireGuardStatsTTL(t *testing.T) {
+	status := NewRecorder("https://mgm")
+	require.NoError(t, status.AddPeer("abc", "abc.netbird", "100.64.0.1", ""))
+	fake := &countingWGIface{}
+	status.SetWgIface(fake)
+
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), fake.calls.Load())
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), fake.calls.Load(), "second call within TTL should reuse")
+
+	status.mux.Lock()
+	status.wgStatsRefreshed = time.Now().Add(-2 * time.Second)
+	status.mux.Unlock()
+
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(2), fake.calls.Load())
 }

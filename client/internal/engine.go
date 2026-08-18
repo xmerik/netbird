@@ -922,6 +922,8 @@ func (e *Engine) removePeer(peerKey string) error {
 
 	e.connMgr.RemovePeerConn(peerKey)
 
+	e.signal.DropPeerCipher(peerKey)
+
 	err := e.statusRecorder.RemovePeer(peerKey)
 	if err != nil {
 		log.Warnf("received error when removing peer %s from status recorder: %v", peerKey, err)
@@ -2297,6 +2299,10 @@ func (e *Engine) getRosenpassAddr() string {
 // lifetime ctx still applies independently, so an engine shutdown aborts the
 // probe even if the caller's ctx is context.Background().
 func (e *Engine) RunHealthProbes(ctx context.Context, waitForResult bool) bool {
+	return e.runHealthProbes(ctx, waitForResult, true)
+}
+
+func (e *Engine) runHealthProbes(ctx context.Context, waitForResult, probeStunTurn bool) bool {
 	// Tie the caller's ctx to the engine lifetime: either cancelling aborts
 	// the probe below.
 	ctx, cancel := context.WithCancel(ctx)
@@ -2321,9 +2327,8 @@ func (e *Engine) RunHealthProbes(ctx context.Context, waitForResult bool) bool {
 
 	e.syncMsgMux.Unlock()
 
-	// Skip STUN/TURN probing for JS/WASM as it's not available
 	relayHealthy := true
-	if runtime.GOOS != "js" {
+	if probeStunTurn && runtime.GOOS != "js" {
 		var results []relay.ProbeResult
 		if waitForResult {
 			results = e.probeStunTurn.ProbeAllWaitResult(ctx, stuns, turns)
@@ -2352,12 +2357,14 @@ const renewNetworkMinInterval = 5 * time.Second
 // wifi<->cellular switch) without a full engine restart. It drops each open peer's
 // ICE agent so the guards renegotiate over the new network — rotating ICE sessions
 // while keeping the WireGuard device, its sessions, and the management/signal/relay
-// connections — wakes the reconnect guards of not-fully-connected peers, and kicks
-// the health probes so a dead management transport reconnects promptly instead of
-// waiting for its keepalive timeouts. If the control plane turns out to be
-// unreachable for a long time, the existing stream-failure handling still escalates
-// to a full client restart on its own. Repeated calls within renewNetworkMinInterval
-// (or while a renewal is already running) are coalesced to avoid a reconnect storm.
+// connections — wakes the reconnect guards of not-fully-connected peers, and checks
+// signal/management health so a dead control-plane transport reconnects promptly
+// instead of waiting for its keepalive timeouts. STUN/TURN probing is skipped here;
+// relay heartbeat and NotifyNetworkChanged already cover relay liveness. If the
+// control plane turns out to be unreachable for a long time, the existing
+// stream-failure handling still escalates to a full client restart on its own.
+// Repeated calls within renewNetworkMinInterval (or while a renewal is already
+// running) are coalesced to avoid a reconnect storm.
 func (e *Engine) RenewNetwork() error {
 	e.syncMsgMux.Lock()
 	if e.ctx.Err() != nil {
@@ -2409,7 +2416,7 @@ func (e *Engine) RenewNetwork() error {
 		srWatcher.NotifyNetworkChanged()
 	}
 
-	go e.RunHealthProbes(e.ctx, false)
+	go e.runHealthProbes(e.ctx, false, false)
 
 	return nil
 }
