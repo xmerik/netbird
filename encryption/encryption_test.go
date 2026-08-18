@@ -57,4 +57,40 @@ var _ = Describe("Encryption", func() {
 		})
 	})
 
+	Context("precomputed Cipher", func() {
+		Specify("should round-trip and match package-level Encrypt/Decrypt", func() {
+			msg := []byte("precomputed")
+			cipher := encryption.NewCipher(decryptionKey.PublicKey(), encryptionKey)
+			peerCipher := encryption.NewCipher(encryptionKey.PublicKey(), decryptionKey)
+
+			encrypted, err := cipher.Encrypt(msg)
+			Expect(err).NotTo(HaveOccurred())
+
+			decrypted, err := peerCipher.Decrypt(encrypted)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(decrypted).To(Equal(msg))
+
+			viaPkg, err := encryption.Decrypt(encrypted, encryptionKey.PublicKey(), decryptionKey)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(viaPkg).To(Equal(msg))
+		})
+
+		Specify("should reject a truncated ciphertext without reading a nonce", func() {
+			cipher := encryption.NewCipher(encryptionKey.PublicKey(), decryptionKey)
+			_, err := cipher.Decrypt([]byte("short"))
+			Expect(err).To(HaveOccurred())
+		})
+
+		Specify("CipherCache should reuse the same Cipher and drop on Remove", func() {
+			cache := encryption.NewCipherCache(encryptionKey)
+			first := cache.For(decryptionKey.PublicKey())
+			second := cache.For(decryptionKey.PublicKey())
+			Expect(first).To(BeIdenticalTo(second))
+
+			cache.Remove(decryptionKey.PublicKey())
+			third := cache.For(decryptionKey.PublicKey())
+			Expect(third).NotTo(BeIdenticalTo(first))
+		})
+	})
+
 })

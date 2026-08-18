@@ -74,6 +74,8 @@ type GrpcClient struct {
 	// connection while the Sync stream keeps failing.
 	syncStreamMu  sync.RWMutex
 	syncStreamErr error
+
+	ciphers *encryption.CipherCache
 }
 
 type ExposeRequest struct {
@@ -164,7 +166,15 @@ func NewClient(ctx context.Context, addr string, ourPrivateKey wgtypes.Key, tlsE
 
 	c.conn = conn
 	c.realClient = proto.NewManagementServiceClient(conn)
+	c.ciphers = encryption.NewCipherCache(ourPrivateKey)
 	return c, nil
+}
+
+func (c *GrpcClient) cipherFor(serverPubKey wgtypes.Key) *encryption.Cipher {
+	if c.ciphers == nil {
+		c.ciphers = encryption.NewCipherCache(c.key)
+	}
+	return c.ciphers.For(serverPubKey)
 }
 
 // GetServerURL returns the management server URL
@@ -350,7 +360,7 @@ func (c *GrpcClient) sendHandshake(ctx context.Context, stream proto.ManagementS
 	handshakeReq := &proto.JobRequest{
 		ID: []byte(uuid.New().String()),
 	}
-	encHello, err := encryption.EncryptMessage(serverPubKey, c.key, handshakeReq)
+	encHello, err := c.cipherFor(serverPubKey).EncryptMessage(handshakeReq)
 	if err != nil {
 		log.Errorf("failed to encrypt handshake message: %v", err)
 		return err
@@ -373,7 +383,7 @@ func (c *GrpcClient) receiveJobRequest(
 	}
 
 	jobReq := &proto.JobRequest{}
-	if err := encryption.DecryptMessage(serverPubKey, c.key, encryptedMsg.Body, jobReq); err != nil {
+	if err := c.cipherFor(serverPubKey).DecryptMessage(encryptedMsg.Body, jobReq); err != nil {
 		log.Warnf("failed to decrypt job request: %v", err)
 		return nil, err
 	}
@@ -406,7 +416,7 @@ func (c *GrpcClient) sendJobResponse(
 	serverPubKey wgtypes.Key,
 	resp *proto.JobResponse,
 ) error {
-	encResp, err := encryption.EncryptMessage(serverPubKey, c.key, resp)
+	encResp, err := c.cipherFor(serverPubKey).EncryptMessage(resp)
 	if err != nil {
 		log.Errorf("failed to encrypt job response for job %s: %v", string(resp.ID), err)
 		return err
@@ -481,7 +491,7 @@ func (c *GrpcClient) connectToSyncStream(ctx context.Context, serverPubKey wgtyp
 	myPrivateKey := c.key
 	myPublicKey := myPrivateKey.PublicKey()
 
-	encryptedReq, err := encryption.EncryptMessage(serverPubKey, myPrivateKey, req)
+	encryptedReq, err := c.cipherFor(serverPubKey).EncryptMessage(req)
 	if err != nil {
 		log.Errorf("failed encrypting message: %s", err)
 		return nil, err
@@ -508,7 +518,7 @@ func (c *GrpcClient) receiveUpdatesEvents(stream proto.ManagementService_SyncCli
 
 		log.Debugf("got an update message from Management Service")
 		decryptedResp := &proto.SyncResponse{}
-		err = encryption.DecryptMessage(serverPubKey, c.key, update.Body, decryptedResp)
+		err = c.cipherFor(serverPubKey).DecryptMessage(update.Body, decryptedResp)
 		if err != nil {
 			log.Errorf("failed decrypting update message from Management Service: %s", err)
 			return err
@@ -592,7 +602,7 @@ func (c *GrpcClient) login(req *proto.LoginRequest) (*proto.LoginResponse, error
 		return nil, err
 	}
 
-	loginReq, err := encryption.EncryptMessage(*serverKey, c.key, req)
+	loginReq, err := c.cipherFor(*serverKey).EncryptMessage(req)
 	if err != nil {
 		log.Errorf("failed to encrypt message: %s", err)
 		return nil, err
@@ -626,7 +636,7 @@ func (c *GrpcClient) login(req *proto.LoginRequest) (*proto.LoginResponse, error
 	}
 
 	loginResp := &proto.LoginResponse{}
-	err = encryption.DecryptMessage(*serverKey, c.key, resp.Body, loginResp)
+	err = c.cipherFor(*serverKey).DecryptMessage(resp.Body, loginResp)
 	if err != nil {
 		log.Errorf("failed to decrypt login response: %s", err)
 		return nil, err
@@ -669,7 +679,7 @@ func (c *GrpcClient) ExtendAuthSession(sysInfo *system.Info, jwtToken string) (*
 		return nil, err
 	}
 
-	reqBody, err := encryption.EncryptMessage(*serverKey, c.key, &proto.ExtendAuthSessionRequest{
+	reqBody, err := c.cipherFor(*serverKey).EncryptMessage(&proto.ExtendAuthSessionRequest{
 		JwtToken: jwtToken,
 		Meta:     infoToMetaData(sysInfo),
 	})
@@ -691,7 +701,7 @@ func (c *GrpcClient) ExtendAuthSession(sysInfo *system.Info, jwtToken string) (*
 	}
 
 	out := &proto.ExtendAuthSessionResponse{}
-	if err := encryption.DecryptMessage(*serverKey, c.key, resp.Body, out); err != nil {
+	if err := c.cipherFor(*serverKey).DecryptMessage(resp.Body, out); err != nil {
 		log.Errorf("failed to decrypt extend auth session response: %s", err)
 		return nil, err
 	}
@@ -714,7 +724,7 @@ func (c *GrpcClient) GetDeviceAuthorizationFlow() (*proto.DeviceAuthorizationFlo
 	defer cancel()
 
 	message := &proto.DeviceAuthorizationFlowRequest{}
-	encryptedMSG, err := encryption.EncryptMessage(*serverKey, c.key, message)
+	encryptedMSG, err := c.cipherFor(*serverKey).EncryptMessage(message)
 	if err != nil {
 		return nil, err
 	}
@@ -728,7 +738,7 @@ func (c *GrpcClient) GetDeviceAuthorizationFlow() (*proto.DeviceAuthorizationFlo
 	}
 
 	flowInfoResp := &proto.DeviceAuthorizationFlow{}
-	err = encryption.DecryptMessage(*serverKey, c.key, resp.Body, flowInfoResp)
+	err = c.cipherFor(*serverKey).DecryptMessage(resp.Body, flowInfoResp)
 	if err != nil {
 		errWithMSG := fmt.Errorf("failed to decrypt device authorization flow message: %s", err)
 		log.Error(errWithMSG)
@@ -754,7 +764,7 @@ func (c *GrpcClient) GetPKCEAuthorizationFlow() (*proto.PKCEAuthorizationFlow, e
 	defer cancel()
 
 	message := &proto.PKCEAuthorizationFlowRequest{}
-	encryptedMSG, err := encryption.EncryptMessage(*serverKey, c.key, message)
+	encryptedMSG, err := c.cipherFor(*serverKey).EncryptMessage(message)
 	if err != nil {
 		return nil, err
 	}
@@ -768,7 +778,7 @@ func (c *GrpcClient) GetPKCEAuthorizationFlow() (*proto.PKCEAuthorizationFlow, e
 	}
 
 	flowInfoResp := &proto.PKCEAuthorizationFlow{}
-	err = encryption.DecryptMessage(*serverKey, c.key, resp.Body, flowInfoResp)
+	err = c.cipherFor(*serverKey).DecryptMessage(resp.Body, flowInfoResp)
 	if err != nil {
 		errWithMSG := fmt.Errorf("failed to decrypt pkce authorization flow message: %s", err)
 		log.Error(errWithMSG)
@@ -791,7 +801,7 @@ func (c *GrpcClient) SyncMeta(sysInfo *system.Info) error {
 		return err
 	}
 
-	syncMetaReq, err := encryption.EncryptMessage(*serverPubKey, c.key, &proto.SyncMetaRequest{Meta: infoToMetaData(sysInfo)})
+	syncMetaReq, err := c.cipherFor(*serverPubKey).EncryptMessage(&proto.SyncMetaRequest{Meta: infoToMetaData(sysInfo)})
 	if err != nil {
 		log.Errorf("failed to encrypt message: %s", err)
 		return err
@@ -855,7 +865,7 @@ func (c *GrpcClient) Logout() error {
 	defer cancel()
 
 	message := &proto.Empty{}
-	encryptedMSG, err := encryption.EncryptMessage(*serverKey, c.key, message)
+	encryptedMSG, err := c.cipherFor(*serverKey).EncryptMessage(message)
 	if err != nil {
 		return fmt.Errorf("encrypt logout message: %w", err)
 	}
@@ -883,7 +893,7 @@ func (c *GrpcClient) CreateExpose(ctx context.Context, req ExposeRequest) (*Expo
 		return nil, err
 	}
 
-	encReq, err := encryption.EncryptMessage(*serverPubKey, c.key, protoReq)
+	encReq, err := c.cipherFor(*serverPubKey).EncryptMessage(protoReq)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt create expose request: %w", err)
 	}
@@ -900,7 +910,7 @@ func (c *GrpcClient) CreateExpose(ctx context.Context, req ExposeRequest) (*Expo
 	}
 
 	exposeResp := &proto.ExposeServiceResponse{}
-	if err := encryption.DecryptMessage(*serverPubKey, c.key, resp.Body, exposeResp); err != nil {
+	if err := c.cipherFor(*serverPubKey).DecryptMessage(resp.Body, exposeResp); err != nil {
 		return nil, fmt.Errorf("decrypt create expose response: %w", err)
 	}
 
@@ -915,7 +925,7 @@ func (c *GrpcClient) RenewExpose(ctx context.Context, domain string) error {
 	}
 
 	req := &proto.RenewExposeRequest{Domain: domain}
-	encReq, err := encryption.EncryptMessage(*serverPubKey, c.key, req)
+	encReq, err := c.cipherFor(*serverPubKey).EncryptMessage(req)
 	if err != nil {
 		return fmt.Errorf("encrypt renew expose request: %w", err)
 	}
@@ -938,7 +948,7 @@ func (c *GrpcClient) StopExpose(ctx context.Context, domain string) error {
 	}
 
 	req := &proto.StopExposeRequest{Domain: domain}
-	encReq, err := encryption.EncryptMessage(*serverPubKey, c.key, req)
+	encReq, err := c.cipherFor(*serverPubKey).EncryptMessage(req)
 	if err != nil {
 		return fmt.Errorf("encrypt stop expose request: %w", err)
 	}

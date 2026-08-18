@@ -91,6 +91,8 @@ type GrpcClient struct {
 	// new stream feeds the same worker, and only triggers a reconnect storm.
 	receiveHandoffBlocked atomic.Bool
 	watchdogWg            sync.WaitGroup
+
+	ciphers *encryption.CipherCache
 }
 
 // Option configures optional GrpcClient behavior.
@@ -140,7 +142,27 @@ func NewClient(ctx context.Context, addr string, key wgtypes.Key, tlsEnabled boo
 
 	c.signalConn = conn
 	c.realClient = proto.NewSignalExchangeClient(conn)
+	c.ciphers = encryption.NewCipherCache(key)
 	return c, nil
+}
+
+func (c *GrpcClient) cipherFor(remotePubKey wgtypes.Key) *encryption.Cipher {
+	if c.ciphers == nil {
+		c.ciphers = encryption.NewCipherCache(c.key)
+	}
+	return c.ciphers.For(remotePubKey)
+}
+
+// DropPeerCipher forgets a cached NaCl shared key for a remote peer.
+func (c *GrpcClient) DropPeerCipher(remoteKey string) {
+	if c.ciphers == nil {
+		return
+	}
+	key, err := wgtypes.ParseKey(remoteKey)
+	if err != nil {
+		return
+	}
+	c.ciphers.Remove(key)
 }
 
 func (c *GrpcClient) StreamConnected() bool {
@@ -418,7 +440,7 @@ func (c *GrpcClient) decryptMessage(msg *proto.EncryptedMessage) (*proto.Message
 	}
 
 	body := &proto.Body{}
-	err = encryption.DecryptMessage(remoteKey, c.key, msg.GetBody(), body)
+	err = c.cipherFor(remoteKey).DecryptMessage(msg.GetBody(), body)
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +460,7 @@ func (c *GrpcClient) encryptMessage(msg *proto.Message) (*proto.EncryptedMessage
 		return nil, err
 	}
 
-	encryptedBody, err := encryption.EncryptMessage(remoteKey, c.key, msg.Body)
+	encryptedBody, err := c.cipherFor(remoteKey).EncryptMessage(msg.Body)
 	if err != nil {
 		return nil, err
 	}
