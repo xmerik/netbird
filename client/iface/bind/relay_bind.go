@@ -47,10 +47,27 @@ func (s *RelayBindJS) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
 			if !ok {
 				return 0, net.ErrClosed
 			}
-			copy(bufs[0], msg.Buffer)
-			sizes[0] = len(msg.Buffer)
+			n := copy(bufs[0], msg.Buffer)
+			sizes[0] = n
 			eps[0] = conn.Endpoint(msg.Endpoint)
-			return 1, nil
+			msg.release()
+			got := 1
+			for got < len(bufs) {
+				select {
+				case msg, ok := <-s.recvChan:
+					if !ok {
+						return got, nil
+					}
+					n := copy(bufs[got], msg.Buffer)
+					sizes[got] = n
+					eps[got] = conn.Endpoint(msg.Endpoint)
+					msg.release()
+					got++
+				default:
+					return got, nil
+				}
+			}
+			return got, nil
 		}
 	}
 
@@ -67,13 +84,25 @@ func (s *RelayBindJS) Close() error {
 	return nil
 }
 
-func (s *RelayBindJS) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte) {
+func (s *RelayBindJS) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte, free func()) {
+	msg := recvMessage{Endpoint: ep, Buffer: buf, Free: free}
 	select {
 	case <-s.ctx.Done():
+		msg.release()
 		return
 	case <-ctx.Done():
+		msg.release()
 		return
-	case s.recvChan <- recvMessage{ep, buf}:
+	default:
+	}
+	select {
+	case <-s.ctx.Done():
+		msg.release()
+		return
+	case <-ctx.Done():
+		msg.release()
+		return
+	case s.recvChan <- msg:
 	}
 }
 

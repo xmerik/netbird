@@ -64,6 +64,9 @@ type ICEBind struct {
 	closed           bool
 	activityRecorder *ActivityRecorder
 
+	endpointCache   map[netip.AddrPort]*wgConn.StdNetEndpoint
+	endpointCacheMu sync.Mutex
+
 	muUDPMux sync.Mutex
 	udpMux   *udpmux.UniversalUDPMuxDefault
 	ipv4Conn *net.UDPConn
@@ -78,10 +81,11 @@ func NewICEBind(transportNet transport.Net, address wgaddr.Address, mtu uint16) 
 		address:          address,
 		mtu:              mtu,
 		endpoints:        make(map[netip.Addr]net.Conn),
-		recvChan:         make(chan recvMessage, 1),
+		recvChan:         make(chan recvMessage, wgConn.IdealBatchSize),
 		closedChan:       make(chan struct{}),
 		closed:           true,
 		activityRecorder: NewActivityRecorder(),
+		endpointCache:    make(map[netip.AddrPort]*wgConn.StdNetEndpoint),
 	}
 
 	rc := receiverCreator{
@@ -111,6 +115,10 @@ func (s *ICEBind) Close() error {
 	s.closed = true
 
 	close(s.closedChan)
+
+	s.endpointCacheMu.Lock()
+	s.endpointCache = make(map[netip.AddrPort]*wgConn.StdNetEndpoint)
+	s.endpointCacheMu.Unlock()
 
 	s.muUDPMux.Lock()
 	s.ipv4Conn = nil
@@ -149,13 +157,25 @@ func (b *ICEBind) RemoveEndpoint(fakeIP netip.Addr) {
 	delete(b.endpoints, fakeIP)
 }
 
-func (b *ICEBind) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte) {
+func (b *ICEBind) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte, free func()) {
+	msg := recvMessage{Endpoint: ep, Buffer: buf, Free: free}
 	select {
 	case <-b.closedChan:
+		msg.release()
 		return
 	case <-ctx.Done():
+		msg.release()
 		return
-	case b.recvChan <- recvMessage{ep, buf}:
+	default:
+	}
+	select {
+	case <-b.closedChan:
+		msg.release()
+		return
+	case <-ctx.Done():
+		msg.release()
+		return
+	case b.recvChan <- msg:
 	}
 }
 
@@ -247,7 +267,7 @@ func (s *ICEBind) createReceiverFn(pc wgConn.BatchReader, conn *net.UDPConn, rxO
 				s.activityRecorder.record(addrPort)
 			}
 
-			ep := &wgConn.StdNetEndpoint{AddrPort: addrPort} // TODO: remove allocation
+			ep := s.cachedEndpoint(addrPort)
 			wgConn.GetSrcFromControl(msg.OOB[:msg.NN], ep)
 			eps[i] = ep
 		}
@@ -336,6 +356,34 @@ func (c *ICEBind) receiveRelayed(buffs [][]byte, sizes []int, eps []wgConn.Endpo
 	c.closedChanMu.RLock()
 	defer c.closedChanMu.RUnlock()
 
+	n, err := c.takeRelayed(buffs, sizes, eps, 0, true)
+	if err != nil {
+		return 0, err
+	}
+	for n < len(buffs) {
+		got, err := c.takeRelayed(buffs, sizes, eps, n, false)
+		if err != nil || got == 0 {
+			break
+		}
+		n++
+	}
+	return n, nil
+}
+
+func (c *ICEBind) takeRelayed(buffs [][]byte, sizes []int, eps []wgConn.Endpoint, i int, block bool) (int, error) {
+	if block {
+		select {
+		case <-c.closedChan:
+			return 0, net.ErrClosed
+		case msg, ok := <-c.recvChan:
+			if !ok {
+				return 0, net.ErrClosed
+			}
+			c.deliverRelayed(buffs, sizes, eps, i, msg)
+			return 1, nil
+		}
+	}
+
 	select {
 	case <-c.closedChan:
 		return 0, net.ErrClosed
@@ -343,18 +391,39 @@ func (c *ICEBind) receiveRelayed(buffs [][]byte, sizes []int, eps []wgConn.Endpo
 		if !ok {
 			return 0, net.ErrClosed
 		}
-		copy(buffs[0], msg.Buffer)
-		sizes[0] = len(msg.Buffer)
-		eps[0] = wgConn.Endpoint(msg.Endpoint)
-
-		if isTransportPkg(buffs, sizes[0]) {
-			if ep, ok := eps[0].(*Endpoint); ok {
-				c.activityRecorder.record(ep.AddrPort)
-			}
-		}
-
+		c.deliverRelayed(buffs, sizes, eps, i, msg)
 		return 1, nil
+	default:
+		return 0, nil
 	}
+}
+
+func (c *ICEBind) deliverRelayed(buffs [][]byte, sizes []int, eps []wgConn.Endpoint, i int, msg recvMessage) {
+	n := copy(buffs[i], msg.Buffer)
+	sizes[i] = n
+	eps[i] = wgConn.Endpoint(msg.Endpoint)
+	msg.release()
+
+	if isTransportPkg(buffs[i:i+1], sizes[i]) {
+		if ep, ok := eps[i].(*Endpoint); ok {
+			c.activityRecorder.record(ep.AddrPort)
+		}
+	}
+}
+
+func (s *ICEBind) cachedEndpoint(addrPort netip.AddrPort) *wgConn.StdNetEndpoint {
+	s.endpointCacheMu.Lock()
+	defer s.endpointCacheMu.Unlock()
+	if s.endpointCache == nil {
+		s.endpointCache = make(map[netip.AddrPort]*wgConn.StdNetEndpoint)
+	}
+	ep, ok := s.endpointCache[addrPort]
+	if ok {
+		return ep
+	}
+	ep = &wgConn.StdNetEndpoint{AddrPort: addrPort}
+	s.endpointCache[addrPort] = ep
+	return ep
 }
 
 func getMessages(msgsPool *sync.Pool) *[]ipv6.Message {

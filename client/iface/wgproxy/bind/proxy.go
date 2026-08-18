@@ -19,7 +19,13 @@ import (
 type Bind interface {
 	SetEndpoint(addr netip.Addr, conn net.Conn)
 	RemoveEndpoint(addr netip.Addr)
-	ReceiveFromEndpoint(ctx context.Context, ep *bind.Endpoint, buf []byte)
+	ReceiveFromEndpoint(ctx context.Context, ep *bind.Endpoint, buf []byte, free func())
+}
+
+// msgReader is implemented by the relay virtual conn so the proxy can take
+// ownership of the pooled payload instead of copying into a fresh buffer.
+type msgReader interface {
+	ReadMsg() (payload []byte, free func(), err error)
 }
 
 type ProxyBind struct {
@@ -40,6 +46,7 @@ type ProxyBind struct {
 
 	closeListener *listener.CloseListener
 	mtu           uint16
+	bufPool       sync.Pool
 }
 
 func NewProxyBind(bind Bind, mtu uint16) *ProxyBind {
@@ -48,6 +55,12 @@ func NewProxyBind(bind Bind, mtu uint16) *ProxyBind {
 		closeListener: listener.NewCloseListener(),
 		pausedCond:    sync.NewCond(&sync.Mutex{}),
 		mtu:           mtu + bufsize.WGBufferOverhead,
+	}
+	p.bufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, p.mtu)
+			return &buf
+		},
 	}
 
 	return p
@@ -179,10 +192,34 @@ func (p *ProxyBind) proxyToLocal(ctx context.Context) {
 		}
 	}()
 
+	reader, hasReadMsg := p.remoteConn.(msgReader)
+
 	for {
-		buf := make([]byte, p.mtu)
-		n, err := p.remoteConn.Read(buf)
+		var (
+			payload []byte
+			free    func()
+			err     error
+		)
+
+		if hasReadMsg {
+			payload, free, err = reader.ReadMsg()
+		} else {
+			bufPtr := p.bufPool.Get().(*[]byte)
+			buf := *bufPtr
+			var n int
+			n, err = p.remoteConn.Read(buf)
+			if err != nil {
+				p.bufPool.Put(bufPtr)
+			} else {
+				payload = buf[:n]
+				free = func() { p.bufPool.Put(bufPtr) }
+			}
+		}
+
 		if err != nil {
+			if free != nil {
+				free()
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -196,7 +233,7 @@ func (p *ProxyBind) proxyToLocal(ctx context.Context) {
 			p.pausedCond.Wait()
 		}
 
-		p.bind.ReceiveFromEndpoint(ctx, p.wgCurrentUsed, buf[:n])
+		p.bind.ReceiveFromEndpoint(ctx, p.wgCurrentUsed, payload, free)
 		p.pausedCond.L.Unlock()
 	}
 }
