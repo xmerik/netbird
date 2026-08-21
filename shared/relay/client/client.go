@@ -188,10 +188,10 @@ type Client struct {
 	// resulting read error as a failure.
 	internallyStoppedFlag *internalStopFlag
 	mu                    sync.RWMutex // protect serviceIsRunning, conns and internallyStoppedFlag
-	readLoopMutex    sync.Mutex
-	wgReadLoop       sync.WaitGroup
-	instanceURL      *RelayAddr
-	muInstanceURL    sync.Mutex
+	readLoopMutex         sync.Mutex
+	wgReadLoop            sync.WaitGroup
+	instanceURL           *RelayAddr
+	muInstanceURL         sync.Mutex
 
 	onDisconnectListener func(string)
 	listenerMutex        sync.Mutex

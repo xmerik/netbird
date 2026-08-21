@@ -409,3 +409,18 @@ func TestRefreshWireGuardStatsTTL(t *testing.T) {
 	require.NoError(t, status.RefreshWireGuardStats())
 	require.Equal(t, int32(2), fake.calls.Load())
 }
+
+func TestRefreshWireGuardStatsInvalidatesOnIfaceChange(t *testing.T) {
+	status := NewRecorder("https://mgm")
+	require.NoError(t, status.AddPeer("abc", "abc.netbird", "100.64.0.1", ""))
+	first := &countingWGIface{}
+	status.SetWgIface(first)
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), first.calls.Load())
+
+	second := &countingWGIface{}
+	status.SetWgIface(second)
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), second.calls.Load(), "new iface should not inherit the TTL")
+	require.Equal(t, int32(1), first.calls.Load(), "old iface should not be queried again")
+}

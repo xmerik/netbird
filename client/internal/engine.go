@@ -297,11 +297,15 @@ type Engine struct {
 
 	sessionWatcher sessionDeadlineWatcher
 
-	// lastRenewNetwork / renewing coalesce platform network-change bursts so
-	// a flapping wifi↔cellular switch cannot drive a reconnect storm. Guarded
-	// by syncMsgMux.
+	// lastRenewNetwork / renewing / renewPending coalesce platform
+	// network-change bursts so a flapping wifi↔cellular switch cannot drive a
+	// reconnect storm. A coalesced call is deferred rather than dropped, so a
+	// second genuine change inside the interval still runs once the window
+	// expires. Guarded by syncMsgMux.
 	lastRenewNetwork time.Time
 	renewing         bool
+	renewPending     bool
+	renewScheduled   bool
 }
 
 // sessionDeadlineWatcher is the engine-facing surface of the SSO session
@@ -922,7 +926,9 @@ func (e *Engine) removePeer(peerKey string) error {
 
 	e.connMgr.RemovePeerConn(peerKey)
 
-	e.signal.DropPeerCipher(peerKey)
+	if e.signal != nil {
+		e.signal.DropPeerCipher(peerKey)
+	}
 
 	err := e.statusRecorder.RemovePeer(peerKey)
 	if err != nil {
@@ -2351,7 +2357,7 @@ func (e *Engine) runHealthProbes(ctx context.Context, waitForResult, probeStunTu
 	return allHealthy
 }
 
-const renewNetworkMinInterval = 5 * time.Second
+var renewNetworkMinInterval = 5 * time.Second
 
 // RenewNetwork handles a platform-reported default-network change (e.g. an Android
 // wifi<->cellular switch) without a full engine restart. It drops each open peer's
@@ -2364,7 +2370,8 @@ const renewNetworkMinInterval = 5 * time.Second
 // control plane turns out to be unreachable for a long time, the existing
 // stream-failure handling still escalates to a full client restart on its own.
 // Repeated calls within renewNetworkMinInterval (or while a renewal is already
-// running) are coalesced to avoid a reconnect storm.
+// running) are coalesced: one trailing renewal runs after the interval instead
+// of dropping a genuine second network change.
 func (e *Engine) RenewNetwork() error {
 	e.syncMsgMux.Lock()
 	if e.ctx.Err() != nil {
@@ -2372,29 +2379,76 @@ func (e *Engine) RenewNetwork() error {
 		return fmt.Errorf("engine is stopping: %w", e.ctx.Err())
 	}
 	if e.renewing {
+		e.renewPending = true
 		e.syncMsgMux.Unlock()
 		log.Debugf("renewing network: already in progress, coalesced")
 		return nil
 	}
 	now := time.Now()
 	if !e.lastRenewNetwork.IsZero() && now.Sub(e.lastRenewNetwork) < renewNetworkMinInterval {
-		elapsed := now.Sub(e.lastRenewNetwork)
+		wait := renewNetworkMinInterval - now.Sub(e.lastRenewNetwork)
+		e.renewPending = true
+		if e.renewScheduled {
+			e.syncMsgMux.Unlock()
+			log.Debugf("renewing network: coalesced, trailing renewal already scheduled")
+			return nil
+		}
+		e.renewScheduled = true
 		e.syncMsgMux.Unlock()
-		log.Debugf("renewing network: coalesced, last renewal %s ago", elapsed)
+		log.Debugf("renewing network: coalesced, trailing renewal in %s", wait)
+		go e.runTrailingRenewNetwork(wait)
 		return nil
 	}
+
+	e.renewPending = false
 	e.renewing = true
 	e.lastRenewNetwork = now
 	srWatcher := e.srWatcher
 	relayManager := e.relayManager
 	e.syncMsgMux.Unlock()
 
-	defer func() {
-		e.syncMsgMux.Lock()
-		e.renewing = false
-		e.syncMsgMux.Unlock()
-	}()
+	e.performNetworkRenew(srWatcher, relayManager)
 
+	e.syncMsgMux.Lock()
+	e.renewing = false
+	pending := e.renewPending
+	e.renewPending = false
+	stopping := e.ctx.Err() != nil
+	wait := time.Duration(0)
+	if elapsed := time.Since(e.lastRenewNetwork); elapsed < renewNetworkMinInterval {
+		wait = renewNetworkMinInterval - elapsed
+	}
+	schedule := pending && !stopping && !e.renewScheduled
+	if schedule {
+		e.renewScheduled = true
+	}
+	e.syncMsgMux.Unlock()
+
+	if schedule {
+		go e.runTrailingRenewNetwork(wait)
+	}
+	return nil
+}
+
+func (e *Engine) runTrailingRenewNetwork(wait time.Duration) {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-e.ctx.Done():
+		e.syncMsgMux.Lock()
+		e.renewScheduled = false
+		e.syncMsgMux.Unlock()
+		return
+	case <-timer.C:
+	}
+
+	e.syncMsgMux.Lock()
+	e.renewScheduled = false
+	e.syncMsgMux.Unlock()
+	_ = e.RenewNetwork()
+}
+
+func (e *Engine) performNetworkRenew(srWatcher *guard.SRWatcher, relayManager *relayClient.Manager) {
 	log.Infof("renewing network: renegotiating peer connections after network change")
 
 	for _, peerKey := range e.peerStore.PeersPubKey() {
@@ -2417,8 +2471,6 @@ func (e *Engine) RenewNetwork() error {
 	}
 
 	go e.runHealthProbes(e.ctx, false, false)
-
-	return nil
 }
 
 // triggerClientRestart triggers a full client restart by cancelling the client context.

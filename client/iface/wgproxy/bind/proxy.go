@@ -19,8 +19,43 @@ import (
 type Bind interface {
 	SetEndpoint(addr netip.Addr, conn net.Conn)
 	RemoveEndpoint(addr netip.Addr)
-	ReceiveFromEndpoint(ctx context.Context, ep *bind.Endpoint, buf []byte, free func())
+	ReceiveFromEndpoint(ctx context.Context, ep *bind.Endpoint, buf []byte, rel bind.BufferReleaser)
 }
+
+type pooledBuffer struct {
+	pool *sync.Pool
+	ptr  *[]byte
+}
+
+func (b *pooledBuffer) Release() {
+	if b == nil || b.ptr == nil {
+		return
+	}
+	b.pool.Put(b.ptr)
+	b.ptr = nil
+	b.pool = nil
+	pooledBufferPool.Put(b)
+}
+
+type funcReleaser struct {
+	fn func()
+}
+
+func (f *funcReleaser) Release() {
+	if f == nil {
+		return
+	}
+	if f.fn != nil {
+		f.fn()
+		f.fn = nil
+	}
+	funcReleaserPool.Put(f)
+}
+
+var (
+	pooledBufferPool = sync.Pool{New: func() any { return &pooledBuffer{} }}
+	funcReleaserPool = sync.Pool{New: func() any { return &funcReleaser{} }}
+)
 
 // msgReader is implemented by the relay virtual conn so the proxy can take
 // ownership of the pooled payload instead of copying into a fresh buffer.
@@ -197,12 +232,18 @@ func (p *ProxyBind) proxyToLocal(ctx context.Context) {
 	for {
 		var (
 			payload []byte
-			free    func()
+			rel     bind.BufferReleaser
 			err     error
 		)
 
 		if hasReadMsg {
+			var free func()
 			payload, free, err = reader.ReadMsg()
+			if free != nil {
+				fr := funcReleaserPool.Get().(*funcReleaser)
+				fr.fn = free
+				rel = fr
+			}
 		} else {
 			bufPtr := p.bufPool.Get().(*[]byte)
 			buf := *bufPtr
@@ -212,13 +253,16 @@ func (p *ProxyBind) proxyToLocal(ctx context.Context) {
 				p.bufPool.Put(bufPtr)
 			} else {
 				payload = buf[:n]
-				free = func() { p.bufPool.Put(bufPtr) }
+				pb := pooledBufferPool.Get().(*pooledBuffer)
+				pb.pool = &p.bufPool
+				pb.ptr = bufPtr
+				rel = pb
 			}
 		}
 
 		if err != nil {
-			if free != nil {
-				free()
+			if rel != nil {
+				rel.Release()
 			}
 			if ctx.Err() != nil {
 				return
@@ -233,7 +277,7 @@ func (p *ProxyBind) proxyToLocal(ctx context.Context) {
 			p.pausedCond.Wait()
 		}
 
-		p.bind.ReceiveFromEndpoint(ctx, p.wgCurrentUsed, payload, free)
+		p.bind.ReceiveFromEndpoint(ctx, p.wgCurrentUsed, payload, rel)
 		p.pausedCond.L.Unlock()
 	}
 }

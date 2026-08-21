@@ -81,11 +81,12 @@ func (s *RelayBindJS) Close() error {
 	}
 	log.Debugf("close RelayBindJS")
 	s.cancel()
+	drainRecvChan(s.recvChan)
 	return nil
 }
 
-func (s *RelayBindJS) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte, free func()) {
-	msg := recvMessage{Endpoint: ep, Buffer: buf, Free: free}
+func (s *RelayBindJS) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte, rel BufferReleaser) {
+	msg := recvMessage{Endpoint: ep, Buffer: buf, Rel: rel}
 	select {
 	case <-s.ctx.Done():
 		msg.release()

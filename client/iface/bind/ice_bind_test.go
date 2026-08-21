@@ -338,7 +338,7 @@ func TestICEBind_receiveRelayedBatches(t *testing.T) {
 	var freed atomic.Int32
 	for i := 0; i < packets; i++ {
 		payload := []byte{byte(i + 1), 0x42}
-		iceBind.ReceiveFromEndpoint(context.Background(), ep, payload, func() { freed.Add(1) })
+		iceBind.ReceiveFromEndpoint(context.Background(), ep, payload, ReleaseFunc(func() { freed.Add(1) }))
 	}
 
 	buffs := make([][]byte, packets)
@@ -363,15 +363,16 @@ func TestICEBind_ReceiveFromEndpointFreesOnCancel(t *testing.T) {
 	close(iceBind.closedChan)
 
 	freed := false
-	iceBind.ReceiveFromEndpoint(context.Background(), &Endpoint{}, []byte("x"), func() { freed = true })
+	iceBind.ReceiveFromEndpoint(context.Background(), &Endpoint{}, []byte("x"), ReleaseFunc(func() { freed = true }))
 	assert.True(t, freed)
 }
 
-func TestICEBind_cachedEndpointReused(t *testing.T) {
+func TestICEBind_CloseReleasesQueuedBuffers(t *testing.T) {
 	iceBind := setupICEBind(t)
-	ap := netip.MustParseAddrPort("203.0.113.1:51820")
-	a := iceBind.cachedEndpoint(ap)
-	b := iceBind.cachedEndpoint(ap)
-	assert.Same(t, a, b)
-	assert.Equal(t, ap, a.AddrPort)
+	iceBind.closed = false
+
+	var freed atomic.Int32
+	iceBind.ReceiveFromEndpoint(context.Background(), &Endpoint{}, []byte("x"), ReleaseFunc(func() { freed.Add(1) }))
+	require.NoError(t, iceBind.Close())
+	assert.Equal(t, int32(1), freed.Load())
 }

@@ -147,9 +147,6 @@ func NewClient(ctx context.Context, addr string, key wgtypes.Key, tlsEnabled boo
 }
 
 func (c *GrpcClient) cipherFor(remotePubKey wgtypes.Key) *encryption.Cipher {
-	if c.ciphers == nil {
-		c.ciphers = encryption.NewCipherCache(c.key)
-	}
 	return c.ciphers.For(remotePubKey)
 }
 
@@ -440,9 +437,16 @@ func (c *GrpcClient) decryptMessage(msg *proto.EncryptedMessage) (*proto.Message
 	}
 
 	body := &proto.Body{}
-	err = c.cipherFor(remoteKey).DecryptMessage(msg.GetBody(), body)
+	cipher, cached := c.ciphers.Lookup(remoteKey)
+	if !cached {
+		cipher = encryption.NewCipher(remoteKey, c.key)
+	}
+	err = cipher.DecryptMessage(msg.GetBody(), body)
 	if err != nil {
 		return nil, err
+	}
+	if !cached {
+		c.ciphers.Store(remoteKey, cipher)
 	}
 
 	return &proto.Message{

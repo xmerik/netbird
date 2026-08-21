@@ -11,6 +11,11 @@ import (
 
 const nonceSize = 24
 
+// maxCipherCacheSize bounds precomputed NaCl shared keys. Signal decrypt can
+// see an arbitrary remote public key before the box is authenticated; without
+// a cap a flood of junk keys would grow the map without bound.
+const maxCipherCacheSize = 1024
+
 // A set of tools to encrypt/decrypt messages being sent through the Signal Exchange Service or Management Service
 // These tools use Golang crypto package (Curve25519, XSalsa20 and Poly1305 to encrypt and authenticate)
 // Wireguard keys are used for encryption
@@ -96,8 +101,40 @@ func (cc *CipherCache) For(remotePubKey wgtypes.Key) *Cipher {
 		return c
 	}
 	c = NewCipher(remotePubKey, cc.privateKey)
-	cc.ciphers[remotePubKey] = c
+	cc.putLocked(remotePubKey, c)
 	return c
+}
+
+// Lookup returns a cached Cipher without computing a new one.
+func (cc *CipherCache) Lookup(remotePubKey wgtypes.Key) (*Cipher, bool) {
+	if cc == nil {
+		return nil, false
+	}
+	cc.mu.RLock()
+	defer cc.mu.RUnlock()
+	c, ok := cc.ciphers[remotePubKey]
+	return c, ok
+}
+
+// Store remembers a Cipher after it has been shown to work (for example after
+// a successful decrypt). Safe to call with a nil cache.
+func (cc *CipherCache) Store(remotePubKey wgtypes.Key, c *Cipher) {
+	if cc == nil || c == nil {
+		return
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	cc.putLocked(remotePubKey, c)
+}
+
+func (cc *CipherCache) putLocked(remotePubKey wgtypes.Key, c *Cipher) {
+	if _, exists := cc.ciphers[remotePubKey]; !exists && len(cc.ciphers) >= maxCipherCacheSize {
+		for k := range cc.ciphers {
+			delete(cc.ciphers, k)
+			break
+		}
+	}
+	cc.ciphers[remotePubKey] = c
 }
 
 // Remove drops a cached Cipher. Safe to call for an unknown key.

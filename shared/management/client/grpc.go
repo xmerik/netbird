@@ -171,9 +171,6 @@ func NewClient(ctx context.Context, addr string, ourPrivateKey wgtypes.Key, tlsE
 }
 
 func (c *GrpcClient) cipherFor(serverPubKey wgtypes.Key) *encryption.Cipher {
-	if c.ciphers == nil {
-		c.ciphers = encryption.NewCipherCache(c.key)
-	}
 	return c.ciphers.For(serverPubKey)
 }
 

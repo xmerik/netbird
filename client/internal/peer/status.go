@@ -1449,6 +1449,7 @@ func (d *Status) SetWgIface(wgInterface WGIfaceStatus) {
 	defer d.mux.Unlock()
 
 	d.wgIface = wgInterface
+	d.wgStatsRefreshed = time.Time{}
 }
 
 func (d *Status) PeersStatus() (*configurer.Stats, error) {
@@ -1461,9 +1462,13 @@ func (d *Status) PeersStatus() (*configurer.Stats, error) {
 	return d.wgIface.FullStats()
 }
 
-// RefreshWireGuardStats fetches fresh WireGuard statistics from the interface
-// and updates the cached peer states. This ensures accurate handshake times and
-// transfer statistics in status reports without running full health probes.
+// RefreshWireGuardStats fetches fresh overlay interface statistics and updates
+// the cached peer states. Results are reused for wgStatsTTL (1s) so a UI poll
+// burst does not walk FullStats under the status lock on every call. Desktop
+// Status RPCs are already single-flighted by probeThrottle; this TTL is the
+// Android PeersList path. Byte counters do not need sub-second granularity —
+// a manual refresh within 1s of an event-driven refresh may show the same
+// numbers. The cache is cleared when SetWgIface replaces the interface.
 func (d *Status) RefreshWireGuardStats() error {
 	d.mux.Lock()
 	defer d.mux.Unlock()
