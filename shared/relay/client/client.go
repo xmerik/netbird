@@ -67,7 +67,12 @@ type Msg struct {
 }
 
 func (m *Msg) Free() {
+	if m.bufPool == nil || m.bufPtr == nil {
+		return
+	}
 	m.bufPool.Put(m.bufPtr)
+	m.bufPtr = nil
+	m.Payload = nil
 }
 
 // connContainer is a container for the connection to the peer. It is responsible for managing the messages from the
@@ -169,7 +174,8 @@ type Client struct {
 	// authKey signs the proof presented with the auth token. Shared via the manager.
 	authKey ed25519.PrivateKey
 
-	bufPool *sync.Pool
+	bufPool      *sync.Pool
+	writeBufPool *sync.Pool
 
 	session   *session
 	mu        sync.Mutex // protect session
@@ -216,6 +222,12 @@ func NewClientWithServerIP(serverURL string, serverIP netip.Addr, authTokenStore
 		bufPool: &sync.Pool{
 			New: func() any {
 				buf := make([]byte, bufferSize)
+				return &buf
+			},
+		},
+		writeBufPool: &sync.Pool{
+			New: func() any {
+				buf := make([]byte, 0, bufferSize)
 				return &buf
 			},
 		},

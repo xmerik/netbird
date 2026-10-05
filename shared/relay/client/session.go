@@ -40,7 +40,7 @@ type session struct {
 	conns     map[messages.PeerID]*connContainer
 	earlyMsgs *earlyMsgBuffer
 	closed    bool
-	mu        sync.Mutex // protect conns and closed
+	mu        sync.RWMutex // protect conns and closed
 	closeOnce sync.Once
 
 	// datagramFallbackTriggered guards a single fallback per connection so a
@@ -263,14 +263,14 @@ func (s *session) handleTransportMsg(buf []byte, bufPtr *[]byte) bool {
 		return true
 	}
 
-	s.mu.Lock()
+	s.mu.RLock()
 	if s.closed {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		s.client.bufPool.Put(bufPtr)
 		return false
 	}
 	container, ok := s.conns[*peerID]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if !ok {
 		msg := Msg{
 			bufPool: s.client.bufPool,
@@ -295,9 +295,9 @@ func (s *session) handleTransportMsg(buf []byte, bufPtr *[]byte) bool {
 }
 
 func (s *session) writeTo(containerRef *connContainer, dstID messages.PeerID, payload []byte) (int, error) {
-	s.mu.Lock()
+	s.mu.RLock()
 	current, ok := s.conns[dstID]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if !ok {
 		return 0, net.ErrClosed
 	}
@@ -306,15 +306,18 @@ func (s *session) writeTo(containerRef *connContainer, dstID messages.PeerID, pa
 		return 0, net.ErrClosed
 	}
 
-	// todo: use buffer pool instead of create new transport msg.
-	msg, err := messages.MarshalTransportMsg(s.encoder.Version(), dstID, payload)
+	bufPtr := s.client.writeBufPool.Get().(*[]byte)
+	msg, err := messages.MarshalTransportMsgTo(*bufPtr, s.encoder.Version(), dstID, payload)
 	if err != nil {
+		s.client.writeBufPool.Put(bufPtr)
 		s.log.Errorf("failed to marshal transport message: %s", err)
 		return 0, err
 	}
 
 	// the write always return with 0 length because the underling does not support the size feedback.
 	_, err = s.conn.Write(msg)
+	*bufPtr = msg[:0]
+	s.client.writeBufPool.Put(bufPtr)
 	if err != nil {
 		if errors.Is(err, netErr.ErrDatagramTooLarge) {
 			s.onDatagramTooLarge(err)

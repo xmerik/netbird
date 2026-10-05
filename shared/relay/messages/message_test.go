@@ -106,6 +106,27 @@ func TestMarshalTransportMsg(t *testing.T) {
 	}
 }
 
+func TestMarshalTransportMsgToReusesBuffer(t *testing.T) {
+	peerID := HashID("abdFAaBcawquEiCMzAabYosuUaGLtSNhKxz+")
+	payload := []byte("payload")
+
+	dst := make([]byte, 0, 128)
+	msg, err := MarshalTransportMsgTo(dst, CurrentProtocolVersion, peerID, payload)
+	if err != nil {
+		t.Fatalf("error: %v", err)
+	}
+	fresh, err := MarshalTransportMsg(CurrentProtocolVersion, peerID, payload)
+	if err != nil {
+		t.Fatalf("error: %v", err)
+	}
+	if string(msg) != string(fresh) {
+		t.Fatalf("pooled marshal diverged from allocating marshal")
+	}
+	if cap(msg) != cap(dst) && cap(msg) < 128 {
+		t.Fatalf("expected reused buffer cap, got %d", cap(msg))
+	}
+}
+
 func TestMarshalHealthcheck(t *testing.T) {
 	msg := MarshalHealthcheck()
 
