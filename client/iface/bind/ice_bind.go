@@ -67,9 +67,6 @@ type ICEBind struct {
 	closed           bool
 	activityRecorder *ActivityRecorder
 
-	endpointCache   map[netip.AddrPort]*wgbackend.StdNetEndpoint
-	endpointCacheMu sync.Mutex
-
 	muUDPMux sync.Mutex
 	udpMux   *udpmux.UniversalUDPMuxDefault
 	ipv4Conn *net.UDPConn
@@ -88,7 +85,6 @@ func NewICEBind(transportNet transport.Net, address wgaddr.Address, mtu uint16) 
 		closedChan:       make(chan struct{}),
 		closed:           true,
 		activityRecorder: NewActivityRecorder(),
-		endpointCache:    make(map[netip.AddrPort]*wgbackend.StdNetEndpoint),
 	}
 
 	rc := receiverCreator{
@@ -138,9 +134,7 @@ func (s *ICEBind) Close() error {
 
 	// The mux is kept: the engine and every peer hold it, and the next Open
 	// points it at the new sockets.
-	s.endpointCacheMu.Lock()
-	s.endpointCache = make(map[netip.AddrPort]*wgbackend.StdNetEndpoint)
-	s.endpointCacheMu.Unlock()
+	drainRecvChan(s.recvChan)
 
 	s.muUDPMux.Lock()
 	s.ipv4Conn = nil
@@ -189,8 +183,8 @@ func (b *ICEBind) RemoveEndpoint(fakeIP netip.Addr, conn net.Conn) {
 	}
 }
 
-func (b *ICEBind) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte, free func()) {
-	msg := recvMessage{Endpoint: ep, Buffer: buf, Free: free}
+func (b *ICEBind) ReceiveFromEndpoint(ctx context.Context, ep *Endpoint, buf []byte, rel BufferReleaser) {
+	msg := recvMessage{Endpoint: ep, Buffer: buf, Rel: rel}
 	closedChan := b.currentClosedChan()
 	select {
 	case <-closedChan:
@@ -300,7 +294,7 @@ func (s *ICEBind) createReceiverFn(pc wgbackend.BatchReader, conn *net.UDPConn, 
 				s.activityRecorder.record(addrPort)
 			}
 
-			ep := s.cachedEndpoint(addrPort)
+			ep := &wgbackend.StdNetEndpoint{AddrPort: addrPort} // TODO: remove allocation
 			wgbackend.GetSrcFromControl(msg.OOB[:msg.NN], ep)
 			eps[i] = ep
 		}
@@ -445,21 +439,6 @@ func (c *ICEBind) deliverRelayed(buffs [][]byte, sizes []int, eps []wgbackend.En
 			c.activityRecorder.record(ep.AddrPort)
 		}
 	}
-}
-
-func (s *ICEBind) cachedEndpoint(addrPort netip.AddrPort) *wgbackend.StdNetEndpoint {
-	s.endpointCacheMu.Lock()
-	defer s.endpointCacheMu.Unlock()
-	if s.endpointCache == nil {
-		s.endpointCache = make(map[netip.AddrPort]*wgbackend.StdNetEndpoint)
-	}
-	ep, ok := s.endpointCache[addrPort]
-	if ok {
-		return ep
-	}
-	ep = &wgbackend.StdNetEndpoint{AddrPort: addrPort}
-	s.endpointCache[addrPort] = ep
-	return ep
 }
 
 func getMessages(msgsPool *sync.Pool) *[]ipv6.Message {
