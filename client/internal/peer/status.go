@@ -33,6 +33,8 @@ const eventQueueSize = 10
 // a threshold every sample would wake every watcher of every routing peer.
 const routerLatencyNotifyThreshold = 5 * time.Millisecond
 
+const wgStatsTTL = time.Second
+
 type ResolvedDomainInfo struct {
 	Prefixes     []netip.Prefix
 	ParentDomain domain.Domain
@@ -338,6 +340,8 @@ type Status struct {
 
 	routeIDLookup routeIDLookup
 	wgIface       WGIfaceStatus
+
+	wgStatsRefreshed time.Time
 }
 
 // NewRecorder returns a new Status instance
@@ -1675,6 +1679,7 @@ func (d *Status) SetWgIface(wgInterface WGIfaceStatus) {
 	defer d.mux.Unlock()
 
 	d.wgIface = wgInterface
+	d.wgStatsRefreshed = time.Time{}
 }
 
 func (d *Status) PeersStatus() (*configurer.Stats, error) {
@@ -1687,9 +1692,10 @@ func (d *Status) PeersStatus() (*configurer.Stats, error) {
 	return d.wgIface.FullStats()
 }
 
-// RefreshWireGuardStats fetches fresh WireGuard statistics from the interface
-// and updates the cached peer states. This ensures accurate handshake times and
-// transfer statistics in status reports without running full health probes.
+// RefreshWireGuardStats fetches fresh overlay interface statistics and updates
+// the cached peer states. A repeat call within wgStatsTTL reuses that result so
+// an Android peer-list poll does not walk the interface on every tick.
+// SetWgIface drops the cache.
 func (d *Status) RefreshWireGuardStats() error {
 	marked, err := d.refreshWireGuardStats()
 	if marked {
@@ -1706,6 +1712,10 @@ func (d *Status) refreshWireGuardStats() (bool, error) {
 
 	if d.wgIface == nil {
 		return false, nil // silently skip if interface not set
+	}
+
+	if !d.wgStatsRefreshed.IsZero() && time.Since(d.wgStatsRefreshed) < wgStatsTTL {
+		return false, nil
 	}
 
 	stats, err := d.wgIface.FullStats()
@@ -1729,6 +1739,7 @@ func (d *Status) refreshWireGuardStats() (bool, error) {
 		d.peers[peerStats.PublicKey] = peerState
 	}
 
+	d.wgStatsRefreshed = time.Now()
 	return marked, nil
 }
 

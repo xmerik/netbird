@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -720,4 +721,53 @@ func TestStatus_PQArmClearedOnUnmarkAndRemove(t *testing.T) {
 			assert.False(t, st.RosenpassEnabled, "a cleared arm must not mark a later handshake")
 		})
 	}
+}
+
+type countingWGIface struct {
+	calls atomic.Int32
+}
+
+func (c *countingWGIface) FullStats() (*configurer.Stats, error) {
+	n := c.calls.Add(1)
+	return &configurer.Stats{
+		Peers: []configurer.Peer{{
+			PublicKey: "abc",
+			RxBytes:   int64(n),
+			TxBytes:   int64(n),
+		}},
+	}, nil
+}
+
+func TestRefreshWireGuardStatsTTL(t *testing.T) {
+	status := NewRecorder("https://mgm")
+	require.NoError(t, status.AddPeer("abc", "abc.netbird", "100.64.0.1", ""))
+	fake := &countingWGIface{}
+	status.SetWgIface(fake)
+
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), fake.calls.Load())
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), fake.calls.Load(), "second call within TTL should reuse")
+
+	status.mux.Lock()
+	status.wgStatsRefreshed = time.Now().Add(-2 * time.Second)
+	status.mux.Unlock()
+
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(2), fake.calls.Load())
+}
+
+func TestRefreshWireGuardStatsInvalidatesOnIfaceChange(t *testing.T) {
+	status := NewRecorder("https://mgm")
+	require.NoError(t, status.AddPeer("abc", "abc.netbird", "100.64.0.1", ""))
+	first := &countingWGIface{}
+	status.SetWgIface(first)
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), first.calls.Load())
+
+	second := &countingWGIface{}
+	status.SetWgIface(second)
+	require.NoError(t, status.RefreshWireGuardStats())
+	require.Equal(t, int32(1), second.calls.Load(), "new iface should not inherit the TTL")
+	require.Equal(t, int32(1), first.calls.Load(), "old iface should not be queried again")
 }
