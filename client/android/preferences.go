@@ -1,16 +1,36 @@
 package android
 
 import (
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/netbirdio/netbird/client/internal/profilemanager"
 	"github.com/netbirdio/netbird/client/mdm"
 )
 
+// preferencesLoadTTL is long enough that the sequential getters behind one
+// Java getPreferences call share a single MDM read and a single config-file
+// read, and short enough that the next UI refresh sees a new policy or file.
+const preferencesLoadTTL = 200 * time.Millisecond
+
+// readConfigFile is profilemanager.ReadConfigOrDefault. Tests replace it.
+var readConfigFile = profilemanager.ReadConfigOrDefault
+
+type prefSnapshot struct {
+	policy *mdm.Policy
+	cfg    *profilemanager.Config
+	err    error
+	at     time.Time
+}
+
 // Preferences exports a subset of the internal config for gomobile
 type Preferences struct {
 	configInput profilemanager.ConfigInput
 	mdmLoader   atomic.Pointer[mdm.Loader]
+
+	loadMu sync.Mutex
+	snap   prefSnapshot
 }
 
 // NewPreferences creates a new Preferences instance
@@ -25,6 +45,7 @@ func NewPreferences(configPath string) *Preferences {
 // this Preferences instance; passing nil disables MDM enforcement.
 func (p *Preferences) SetMDMPolicyFetcher(f PolicyFetcher) {
 	p.mdmLoader.Store(loaderFor(f))
+	p.invalidate()
 }
 
 // GetRestrictionsJSON returns the UI enforcement snapshot derived from the
@@ -34,7 +55,35 @@ func (p *Preferences) GetRestrictionsJSON() (string, error) {
 }
 
 func (p *Preferences) policy() *mdm.Policy {
-	return p.mdmLoader.Load().Load()
+	pol, _, _ := p.load()
+	return pol
+}
+
+// configFile returns the config from the current snapshot. Staged
+// configInput values are still applied by the caller before this is used.
+func (p *Preferences) configFile() (*profilemanager.Config, error) {
+	_, cfg, err := p.load()
+	return cfg, err
+}
+
+// load reads the MDM policy and the config file once per burst. Setters and
+// Commit drop the snapshot so the next read is not stuck on the old file.
+func (p *Preferences) load() (*mdm.Policy, *profilemanager.Config, error) {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+	if !p.snap.at.IsZero() && time.Since(p.snap.at) < preferencesLoadTTL {
+		return p.snap.policy, p.snap.cfg, p.snap.err
+	}
+	pol := p.mdmLoader.Load().Load()
+	cfg, err := readConfigFile(p.configInput.ConfigPath)
+	p.snap = prefSnapshot{policy: pol, cfg: cfg, err: err, at: time.Now()}
+	return pol, cfg, err
+}
+
+func (p *Preferences) invalidate() {
+	p.loadMu.Lock()
+	p.snap = prefSnapshot{}
+	p.loadMu.Unlock()
 }
 
 // GetManagementURL reads URL from config file
@@ -46,7 +95,7 @@ func (p *Preferences) GetManagementURL() (string, error) {
 		return p.configInput.ManagementURL, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return "", err
 	}
@@ -80,7 +129,7 @@ func (p *Preferences) HasPreSharedKey() (bool, error) {
 		return *p.configInput.PreSharedKey != "", nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -106,7 +155,7 @@ func (p *Preferences) GetRosenpassEnabled() (bool, error) {
 		return *p.configInput.RosenpassEnabled, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -127,7 +176,7 @@ func (p *Preferences) GetRosenpassPermissive() (bool, error) {
 		return *p.configInput.RosenpassPermissive, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -143,7 +192,7 @@ func (p *Preferences) GetDisableClientRoutes() (bool, error) {
 		return *p.configInput.DisableClientRoutes, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -164,7 +213,7 @@ func (p *Preferences) GetDisableServerRoutes() (bool, error) {
 		return *p.configInput.DisableServerRoutes, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -185,7 +234,7 @@ func (p *Preferences) GetDisableDNS() (bool, error) {
 		return *p.configInput.DisableDNS, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -206,7 +255,7 @@ func (p *Preferences) GetDisableFirewall() (bool, error) {
 		return *p.configInput.DisableFirewall, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -227,7 +276,7 @@ func (p *Preferences) GetServerSSHAllowed() (bool, error) {
 		return *p.configInput.ServerSSHAllowed, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -249,7 +298,7 @@ func (p *Preferences) GetEnableSSHRoot() (bool, error) {
 		return *p.configInput.EnableSSHRoot, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -271,7 +320,7 @@ func (p *Preferences) GetEnableSSHSFTP() (bool, error) {
 		return *p.configInput.EnableSSHSFTP, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -293,7 +342,7 @@ func (p *Preferences) GetEnableSSHLocalPortForwarding() (bool, error) {
 		return *p.configInput.EnableSSHLocalPortForwarding, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -315,7 +364,7 @@ func (p *Preferences) GetEnableSSHRemotePortForwarding() (bool, error) {
 		return *p.configInput.EnableSSHRemotePortForwarding, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -340,7 +389,7 @@ func (p *Preferences) GetBlockInbound() (bool, error) {
 		return *p.configInput.BlockInbound, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -361,7 +410,7 @@ func (p *Preferences) GetDisableIPv6() (bool, error) {
 		return *p.configInput.DisableIPv6, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -382,7 +431,7 @@ func (p *Preferences) GetForceRelay() (bool, error) {
 		return *p.configInput.ForceRelay, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
@@ -396,11 +445,13 @@ func (p *Preferences) GetRemoteJobsAllowed() (bool, error) {
 		return *p.configInput.RemoteJobsAllowed, nil
 	}
 
-	cfg, err := profilemanager.ReadConfigOrDefault(p.configInput.ConfigPath)
+	cfg, err := p.configFile()
 	if err != nil {
 		return false, err
 	}
-	cfg.ApplyMDMPolicy(policy)
+	// WithMDMPolicy copies first. ApplyMDMPolicy would mutate the snapshot
+	// that the rest of this burst is still reading.
+	cfg = cfg.WithMDMPolicy(policy)
 	if cfg.RemoteJobsAllowed == nil {
 		return false, nil
 	}
@@ -414,9 +465,11 @@ func (p *Preferences) SetRemoteJobsAllowed(allowed bool) {
 
 // Commit writes out the changes to the config file
 func (p *Preferences) Commit() error {
+	p.invalidate()
 	if err := profilemanager.CheckMDMConflicts(p.configInput, p.policy()); err != nil {
 		return err
 	}
 	_, err := profilemanager.UpdateOrCreateConfig(p.configInput)
+	p.invalidate()
 	return err
 }

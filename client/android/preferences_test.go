@@ -2,6 +2,7 @@ package android
 
 import (
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/netbirdio/netbird/client/internal/profilemanager"
@@ -142,5 +143,38 @@ func TestPreferences_MDMNetworkKeysBeatLocalValues(t *testing.T) {
 		if !got {
 			t.Errorf("%s: the MDM value must win over the staged local value", name)
 		}
+	}
+}
+
+// TestPreferences_GetBurstLoadsOnce is the Java getPreferences shape: nine
+// getters in a row. They share one config-file read and one MDM load.
+func TestPreferences_GetBurstLoadsOnce(t *testing.T) {
+	var reads atomic.Int32
+	orig := readConfigFile
+	readConfigFile = func(path string) (*profilemanager.Config, error) {
+		reads.Add(1)
+		return orig(path)
+	}
+	t.Cleanup(func() { readConfigFile = orig })
+
+	p := NewPreferences(filepath.Join(t.TempDir(), "netbird.json"))
+	getters := []func() (bool, error){
+		p.GetRosenpassEnabled,
+		p.GetRosenpassPermissive,
+		p.GetDisableClientRoutes,
+		p.GetDisableServerRoutes,
+		p.GetDisableDNS,
+		p.GetDisableFirewall,
+		p.GetServerSSHAllowed,
+		p.GetBlockInbound,
+		p.GetDisableIPv6,
+	}
+	for _, get := range getters {
+		if _, err := get(); err != nil {
+			t.Fatalf("getter: %v", err)
+		}
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("config file reads = %d, want 1 for one getPreferences burst", got)
 	}
 }
