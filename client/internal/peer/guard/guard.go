@@ -208,7 +208,23 @@ func (g *Guard) newReconnectTicker(ctx context.Context) *backoff.Ticker {
 	}, ctx)
 
 	ticker := backoff.NewTicker(bo)
-	<-ticker.C // consume the initial tick what is happening right after the ticker has been created
+	// backoff.NewTicker fires immediately. Keep that tick when the signal
+	// socket is already up so the offer goes out now. While it is down, drop
+	// the tick: the next interval still fires, and a failed send falls through
+	// to that tick because the callback does not stop the ticker.
+	if !g.signalReady() {
+		<-ticker.C
+	}
 
 	return ticker
+}
+
+// signalReady reports whether the signal socket can take an offer. A nil
+// watcher or client is not ready, so the reconnect loop does not send into
+// a socket that is still down.
+func (g *Guard) signalReady() bool {
+	if g == nil || g.srWatcher == nil || g.srWatcher.signalClient == nil {
+		return false
+	}
+	return g.srWatcher.signalClient.Ready()
 }
