@@ -48,6 +48,38 @@ func (hook ContextHook) Fire(entry *logrus.Entry) error {
 	}
 	src := hook.parseSrc(caller.File)
 	entry.Data[EntryKeySource] = fmt.Sprintf("%s:%v", src, caller.Line)
+	return hook.applyContext(entry)
+}
+
+// LogcatHook adds the same context fields as ContextHook, and the caller
+// source only at Trace. ReportCaller stays off so other levels do not walk
+// the stack.
+type LogcatHook struct {
+	ContextHook
+}
+
+// NewLogcatHook builds the hook SetLogcatFormatter installs.
+func NewLogcatHook() *LogcatHook {
+	return &LogcatHook{ContextHook: *NewContextHook()}
+}
+
+// Fire records context fields on every line and the caller only at Trace.
+func (hook LogcatHook) Fire(entry *logrus.Entry) error {
+	if entry.Level == logrus.TraceLevel {
+		caller := entry.Caller
+		if caller == nil {
+			caller = traceCaller()
+		}
+		src := hook.parseSrc(caller.File)
+		if entry.Data == nil {
+			entry.Data = logrus.Fields{}
+		}
+		entry.Data[EntryKeySource] = fmt.Sprintf("%s:%v", src, caller.Line)
+	}
+	return hook.applyContext(entry)
+}
+
+func (hook ContextHook) applyContext(entry *logrus.Entry) error {
 	additionalEntries(entry)
 
 	if entry.Context == nil {
@@ -64,6 +96,31 @@ func (hook ContextHook) Fire(entry *logrus.Entry) error {
 	addFields(entry)
 
 	return nil
+}
+
+// traceCaller finds the first frame outside logrus and this hook. It runs
+// only for Trace lines.
+func traceCaller() *runtime.Frame {
+	pcs := make([]uintptr, 32)
+	n := runtime.Callers(2, pcs)
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		file := frame.File
+		if file != "" && !skipCallerFrame(file) {
+			return &frame
+		}
+		if !more {
+			break
+		}
+	}
+	return &runtime.Frame{File: "caller_not_available"}
+}
+
+func skipCallerFrame(file string) bool {
+	return strings.Contains(file, "sirupsen/logrus") ||
+		strings.Contains(file, "/formatter/hook/") ||
+		strings.Contains(file, "/runtime/")
 }
 
 func (hook ContextHook) moduleName() string {

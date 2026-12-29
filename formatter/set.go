@@ -31,8 +31,9 @@ func SetJSONFormatter(logger *logrus.Logger) {
 }
 
 // SetLogcatFormatter set the logcat formatter for given logger.
+// Caller frames are recorded only at Trace. Other levels skip the stack walk.
 func SetLogcatFormatter(logger *logrus.Logger) {
 	logger.Formatter = logcat.NewLogcatFormatter()
-	logger.ReportCaller = true
-	logger.AddHook(hook.NewContextHook())
+	logger.ReportCaller = false
+	logger.AddHook(hook.NewLogcatHook())
 }

@@ -38,7 +38,12 @@ func (f *Formatter) Format(entry *logrus.Entry) ([]byte, error) {
 
 	level := f.parseLevel(entry.Level)
 
-	return []byte(fmt.Sprintf("[%s] %s%s %s\n", level, fields, entry.Data["source"], entry.Message)), nil
+	source := ""
+	if s, ok := entry.Data["source"].(string); ok && s != "" {
+		source = s + " "
+	}
+
+	return []byte(fmt.Sprintf("[%s] %s%s%s\n", level, fields, source, entry.Message)), nil
 }
 
 func (f *Formatter) parseLevel(level logrus.Level) string {
