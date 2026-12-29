@@ -538,28 +538,23 @@ func (s *SSHClient) dialAndHandshake(gen uint64, host string, port int, clientCo
 }
 
 func (s *SSHClient) readLoop(r io.Reader, name string) string {
-	buf := make([]byte, 4096)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			s.mu.Lock()
-			listener := s.listener
-			s.mu.Unlock()
-			if listener != nil {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				listener.OnData(chunk)
-			}
+	err := readCoalesced(r, sshCoalesce, sshBatchSize, func(chunk []byte) {
+		s.mu.Lock()
+		listener := s.listener
+		s.mu.Unlock()
+		if listener != nil {
+			listener.OnData(chunk)
 		}
-		if err != nil {
-			// EOF is a normal shell exit, so report it without a reason.
-			if errors.Is(err, io.EOF) {
-				return ""
-			}
-			log.Debugf("ssh %s read: %v", name, err)
-			return rootCause(err).Error()
+	})
+	if err != nil {
+		// EOF is a normal shell exit, so report it without a reason.
+		if errors.Is(err, io.EOF) {
+			return ""
 		}
+		log.Debugf("ssh %s read: %v", name, err)
+		return rootCause(err).Error()
 	}
+	return ""
 }
 
 // notifyStatus writes a progress line to the terminal through the normal
