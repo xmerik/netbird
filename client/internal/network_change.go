@@ -216,6 +216,46 @@ func (e *Engine) redialOnUnderlayChange(change networkmonitor.Change, hostDNS dn
 	return true
 }
 
+// noteUnderlayLoss forgets cached STUN mappings and marks P2P peers lost.
+// The mark is delayed by relaySweptAfter so peers are not moved onto a relay
+// the sweep is about to close, and it expires with the control-plane budget.
+func noteUnderlayLoss(forget func(), mark func(notBefore, until time.Time), now time.Time) {
+	if forget != nil {
+		forget()
+	}
+	if mark != nil {
+		mark(now.Add(relaySweptAfter), now.Add(controlPlaneRecoveryTimeout))
+	}
+}
+
+// mobileUnderlayPlatform is the set of builds whose network monitor cannot
+// see underlay changes, so the OS callback has to mark dead P2P peers itself.
+func mobileUnderlayPlatform() bool {
+	return runtime.GOOS == "android" || runtime.GOOS == "ios"
+}
+
+// onMobileNetworkChange marks P2P peers lost after the phone switches
+// networks. It does not restart the engine: the desktop recovery watch is
+// what cancels the client, and mobile has no underlay monitor to arm it.
+func (e *Engine) onMobileNetworkChange() {
+	if e.ctx.Err() != nil {
+		return
+	}
+	var forget func()
+	if e.udpMux != nil {
+		forget = e.udpMux.ForgetMappings
+	}
+	noteUnderlayLoss(forget, func(notBefore, until time.Time) {
+		e.markLostP2PPeers(false, notBefore, until)
+	}, time.Now())
+
+	if relay := e.relayManager; relay != nil && relay.HasRelayAddress() {
+		watchCtx := e.mobileRecovery.replace(e.ctx)
+		e.shutdownWg.Add(1)
+		go e.moveMarkedPeersWhenRelayBack(watchCtx, relay.Ready)
+	}
+}
+
 // rebindWGSocket reopens the userspace WireGuard socket, on the same port, so
 // it binds to the interface that now holds the default route. Kernel
 // WireGuard has no such socket to reopen.

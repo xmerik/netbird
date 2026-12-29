@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/netbirdio/ice/v4"
@@ -578,22 +579,128 @@ func (w *WorkerICE) onICESelectedCandidatePair(sampleNow chan<- struct{}) func(c
 // candidate pair until the agent is closed. Route selection compares the
 // recorded latencies of high availability peers, so it has to keep following
 // the path instead of freezing at the value observed when the pair was chosen.
+// latencyJob is one ICE agent's place in the shared sampling loop.
+type latencyJob struct {
+	ctx    context.Context
+	sample func()
+	active func() bool
+}
+
+// latencyHub samples every registered agent from one ticker. Peers that are
+// not carrying a selected route are skipped.
+type latencyHub struct {
+	mu      sync.Mutex
+	jobs    map[*latencyJob]struct{}
+	started bool
+}
+
+var (
+	latencyHubOnce     sync.Once
+	sharedLatencyHub   *latencyHub
+	latencyTickerCount atomic.Int32
+)
+
+func latencyHubInstance() *latencyHub {
+	latencyHubOnce.Do(func() {
+		sharedLatencyHub = &latencyHub{jobs: map[*latencyJob]struct{}{}}
+	})
+	return sharedLatencyHub
+}
+
+func (h *latencyHub) ensure() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.started {
+		return
+	}
+	h.started = true
+	latencyTickerCount.Add(1)
+	ticker := time.NewTicker(latencySampleInterval)
+	go func() {
+		for range ticker.C {
+			h.sampleAll()
+		}
+	}()
+}
+
+func (h *latencyHub) register(job *latencyJob) {
+	h.ensure()
+	h.mu.Lock()
+	h.jobs[job] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *latencyHub) unregister(job *latencyJob) {
+	h.mu.Lock()
+	delete(h.jobs, job)
+	h.mu.Unlock()
+}
+
+func (h *latencyHub) sampleAll() {
+	h.mu.Lock()
+	jobs := make([]*latencyJob, 0, len(h.jobs))
+	for job := range h.jobs {
+		jobs = append(jobs, job)
+	}
+	h.mu.Unlock()
+
+	for _, job := range jobs {
+		if job.ctx.Err() != nil {
+			h.unregister(job)
+			continue
+		}
+		if job.active != nil && !job.active() {
+			continue
+		}
+		job.sample()
+	}
+}
+
 func (w *WorkerICE) sampleLatency(ctx context.Context, agent *icemaker.ThreadSafeAgent, sampleNow <-chan struct{}) {
 	var sampler latencySampler
+	if w.ownsSelectedRoute() {
+		w.updateLatency(ctx, agent, &sampler)
+	}
 
-	ticker := time.NewTicker(latencySampleInterval)
-	defer ticker.Stop()
+	job := &latencyJob{
+		ctx: ctx,
+		active: func() bool {
+			return w.ownsSelectedRoute()
+		},
+		sample: func() {
+			if ctx.Err() != nil {
+				return
+			}
+			w.updateLatency(ctx, agent, &sampler)
+		},
+	}
+	hub := latencyHubInstance()
+	hub.register(job)
+	defer hub.unregister(job)
 
 	for {
-		w.updateLatency(ctx, agent, &sampler)
-
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
 		case <-sampleNow:
+			if w.ownsSelectedRoute() {
+				w.updateLatency(ctx, agent, &sampler)
+			}
 		}
 	}
+}
+
+// ownsSelectedRoute reports whether this peer is carrying a route the selector
+// has chosen. Latency for every other peer is not an input to route selection.
+func (w *WorkerICE) ownsSelectedRoute() bool {
+	if w.statusRecorder == nil {
+		return false
+	}
+	state, err := w.statusRecorder.GetPeer(w.config.Key)
+	if err != nil {
+		return false
+	}
+	return len(state.GetRoutes()) > 0
 }
 
 func (w *WorkerICE) updateLatency(ctx context.Context, agent *icemaker.ThreadSafeAgent, sampler *latencySampler) {

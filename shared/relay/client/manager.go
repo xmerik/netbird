@@ -151,24 +151,46 @@ func NewManager(ctx context.Context, serverURLs []string, peerID string, mtu uin
 // Additionally, it starts a cleanup loop to remove unused relay connections.
 // The manager will automatically reconnect to the relay server in case of disconnection.
 func (m *Manager) Serve() error {
+	return m.serve(true)
+}
+
+// ServeAsync starts the pick and the cleanup loop and returns without waiting
+// for a home relay. The initial pick error is recorded on the reconnect guard,
+// the same way a failed Serve used to log-and-continue in connect.
+func (m *Manager) ServeAsync() error {
+	return m.serve(false)
+}
+
+func (m *Manager) serve(wait bool) error {
 	if m.running {
 		return fmt.Errorf("manager already serving")
 	}
 	m.running = true
 	log.Debugf("starting relay client manager with %v relay servers", m.serverPicker.ServerURLs.Load())
 
-	s, err := m.serverPicker.Pick(m.ctx)
-	if err != nil {
+	picked := m.serverPicker.StartPick(m.ctx)
+	go m.startCleanupLoop()
+	if !wait {
+		go m.finishPick(picked)
+		return nil
+	}
+	return m.finishPick(picked)
+}
+
+// finishPick adopts the chosen home relay and starts the reconnect supervisor.
+// The supervisor runs on its own goroutine: it blocks until the home session
+// ends, so calling it on Serve's goroutine would never return.
+func (m *Manager) finishPick(picked <-chan pickOutcome) error {
+	outcome := <-picked
+	if outcome.Err != nil {
 		// record the initial failure so status shows the real reason before
 		// the guard's first retry tick
-		m.reconnectGuard.setLastError(err)
-	} else {
-		m.adoptHome(s)
+		m.reconnectGuard.setLastError(outcome.Err)
+	} else if outcome.Session != nil {
+		m.adoptHome(outcome.Session)
 	}
-
-	go m.superviseHome(s)
-	go m.startCleanupLoop()
-	return err
+	go m.superviseHome(outcome.Session)
+	return outcome.Err
 }
 
 // OpenConn opens a connection to the given peer key. If the peer is on the same relay server, the connection will be
@@ -296,7 +318,11 @@ func (m *Manager) RelayStates() []RelayConnState {
 // HasRelayAddress returns true if the manager is serving. With this method can check if the peer can communicate with
 // Relay service.
 func (m *Manager) HasRelayAddress() bool {
-	return len(m.serverPicker.ServerURLs.Load().([]string)) > 0
+	if m == nil || m.serverPicker == nil {
+		return false
+	}
+	urls, _ := m.serverPicker.ServerURLs.Load().([]string)
+	return len(urls) > 0
 }
 
 func (m *Manager) UpdateServerURLs(serverURLs []string) {

@@ -15,6 +15,7 @@ type MockClient struct {
 	ReceiveFunc                  func(ctx context.Context, msgHandler func(msg *proto.Message) error) error
 	SendToStreamFunc             func(msg *proto.EncryptedMessage) error
 	SendFunc                     func(msg *proto.Message) error
+	StreamSendFunc               func(msg *proto.Message) error
 	SetOnReconnectedListenerFunc func(f func())
 	UpdateAuthTokenFunc          func(token []byte)
 }
@@ -89,4 +90,13 @@ func (sm *MockClient) Send(msg *proto.Message) error {
 		return nil
 	}
 	return sm.SendFunc(msg)
+}
+
+// StreamSend prefers StreamSendFunc and otherwise records the message through
+// Send, so tests that only set SendFunc still observe offers and answers.
+func (sm *MockClient) StreamSend(msg *proto.Message) error {
+	if sm.StreamSendFunc != nil {
+		return sm.StreamSendFunc(msg)
+	}
+	return sm.Send(msg)
 }

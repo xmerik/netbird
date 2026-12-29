@@ -46,10 +46,11 @@ func (n *notifier) onNewSearchDomains(searchDomains []string) {
 
 func (n *notifier) notify() {
 	n.listenerMux.Lock()
-	defer n.listenerMux.Unlock()
-	if n.listener == nil {
+	listener := n.listener
+	n.listenerMux.Unlock()
+	if listener == nil {
 		return
 	}
 
-	n.listener.OnNetworkChanged("")
+	listener.OnNetworkChanged("")
 }

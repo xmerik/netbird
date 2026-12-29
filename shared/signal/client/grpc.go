@@ -71,6 +71,9 @@ type GrpcClient struct {
 	signalConn *grpc.ClientConn
 	ctx        context.Context
 	stream     proto.SignalExchange_ConnectStreamClient
+	// streamSendMu serializes Send on the stream. Recv may run beside one Send,
+	// but two Sends must not.
+	streamSendMu sync.Mutex
 	// connectedCh used to notify goroutines waiting for the connection to the Signal stream
 	connectedCh chan struct{}
 	mux         sync.Mutex
@@ -516,6 +519,9 @@ func (c *GrpcClient) SendToStream(msg *proto.EncryptedMessage) error {
 	if !c.Ready() {
 		return fmt.Errorf("no connection to signal")
 	}
+
+	c.streamSendMu.Lock()
+	defer c.streamSendMu.Unlock()
 	if c.stream == nil {
 		return fmt.Errorf("connection to the Signal Exchange has not been established yet. Please call GrpcClient.Receive before sending messages")
 	}
@@ -582,6 +588,20 @@ func (c *GrpcClient) encryptMessage(msg *proto.Message) (*proto.EncryptedMessage
 // Send sends a message to the remote Peer through the Signal Exchange.
 func (c *GrpcClient) Send(msg *proto.Message) error {
 	return c.send(c.ctx, msg)
+}
+
+// StreamSend encrypts msg and writes it on the stream Receive already holds.
+// It does not retry and it does not report a per-message status: the error
+// from the write is the only failure the caller can act on.
+func (c *GrpcClient) StreamSend(msg *proto.Message) error {
+	if !c.Ready() {
+		return fmt.Errorf("no connection to signal")
+	}
+	encrypted, err := c.encryptMessage(msg)
+	if err != nil {
+		return err
+	}
+	return c.SendToStream(encrypted)
 }
 
 // send delivers a message deriving per-attempt timeouts from parentCtx, so a

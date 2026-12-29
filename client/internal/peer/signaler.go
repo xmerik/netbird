@@ -30,7 +30,7 @@ func (s *Signaler) SignalAnswer(offer OfferAnswer, remoteKey string) error {
 }
 
 func (s *Signaler) SignalICECandidate(candidate ice.Candidate, remoteKey string) error {
-	return s.signal.Send(&sProto.Message{
+	return s.signal.StreamSend(&sProto.Message{
 		Key:       s.wgPrivateKey.PublicKey().String(),
 		RemoteKey: remoteKey,
 		Body: &sProto.Body{
@@ -73,7 +73,7 @@ func (s *Signaler) signalOfferAnswer(offerAnswer OfferAnswer, remoteKey string, 
 		return err
 	}
 
-	if err = s.signal.Send(msg); err != nil {
+	if err = s.signal.StreamSend(msg); err != nil {
 		return err
 	}
 

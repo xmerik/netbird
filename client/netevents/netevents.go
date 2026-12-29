@@ -34,6 +34,10 @@ type Manager struct {
 	netState *netstate.State
 	sweeper  *sweep.Sweeper
 	recorder Recorder
+	// onChange runs after a network switch has been marked stale. The mobile
+	// engine uses it to forget STUN mappings and mark dead P2P peers. It is
+	// copied under mu and called without the lock.
+	onChange func()
 }
 
 // NewManager creates a Manager reporting into recorder, starting online.
@@ -67,16 +71,33 @@ func (m *Manager) SetNetworkAvailable(available bool) {
 	m.recorder.SetNetworkAvailable(available)
 }
 
+// SetNetworkChangeHook installs the callback NotifyNetworkChange runs after it
+// has marked connections stale. A nil hook clears it. The callback is invoked
+// without the manager lock.
+func (m *Manager) SetNetworkChangeHook(hook func()) {
+	m.mu.Lock()
+	m.onChange = hook
+	m.mu.Unlock()
+}
+
 // NotifyNetworkChange marks the management, signal and relay connections
 // stale after the OS switched networks and schedules a sweep that cuts
 // whatever has not redialed on the new network by then. The engine and the
-// TUN device stay untouched.
+// TUN device stay untouched. A hook registered with SetNetworkChangeHook runs
+// after the sweep is scheduled.
 //
 // Panics on a nil receiver: only the mobile bindings that own a Manager
 // report network changes.
 func (m *Manager) NotifyNetworkChange() {
+	m.mu.Lock()
+	hook := m.onChange
+	m.mu.Unlock()
+
 	m.sweeper.MarkNetworkChange()
 	log.Infof("network change: connections marked stale")
+	if hook != nil {
+		hook()
+	}
 }
 
 // IsOnline reports whether the OS reports at least one usable network.

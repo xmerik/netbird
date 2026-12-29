@@ -429,21 +429,35 @@ func (c *Client) SetInfoLogLevel() {
 	log.SetLevel(log.InfoLevel)
 }
 
-// PeersList return with the list of the PeerInfos
+// PeersList returns the fields the peer list reads: address, name and
+// connection status. It does not walk the WireGuard device or format the
+// detail strings.
 func (c *Client) PeersList() *PeerInfoArray {
+	entries := c.recorder.PeerListSnapshot()
+	peerInfos := make([]PeerInfo, len(entries))
+	for n, p := range entries {
+		peerInfos[n] = PeerInfo{
+			IP:         p.IP,
+			IPv6:       p.IPv6,
+			FQDN:       p.FQDN,
+			ConnStatus: int(p.ConnStatus),
+		}
+	}
+	return &PeerInfoArray{items: peerInfos}
+}
 
-	// The recorder only caches transfer counters and handshake times; nothing
-	// refreshes them on its own, so without this they read as zero. The desktop
-	// daemon does the same before serving a full peer status.
+// PeerDetail returns the full peer record for one public key, including
+// transfer counters and handshake time. The list path does not build this.
+func (c *Client) PeerDetail(pubKey string) *PeerInfo {
 	if err := c.recorder.RefreshWireGuardStats(); err != nil {
 		log.Debugf("failed to refresh WireGuard stats: %v", err)
 	}
 
-	fullStatus := c.recorder.GetFullStatus()
-
-	peerInfos := make([]PeerInfo, len(fullStatus.Peers))
-	for n, p := range fullStatus.Peers {
-		pi := PeerInfo{
+	for _, p := range c.recorder.GetFullStatus().Peers {
+		if p.PubKey != pubKey {
+			continue
+		}
+		info := PeerInfo{
 			IP:         p.IP,
 			IPv6:       p.IPv6,
 			FQDN:       p.FQDN,
@@ -464,9 +478,9 @@ func (c *Client) PeersList() *PeerInfoArray {
 			LocalIceCandidateEndpoint:  p.LocalIceCandidateEndpoint,
 			RemoteIceCandidateEndpoint: p.RemoteIceCandidateEndpoint,
 		}
-		peerInfos[n] = pi
+		return &info
 	}
-	return &PeerInfoArray{items: peerInfos}
+	return nil
 }
 
 func (c *Client) Networks() *NetworkArray {

@@ -31,7 +31,9 @@ const eventQueueSize = 10
 // routerLatencyNotifyThreshold is the latency or noise change that notifies the route
 // watchers subscribed to a peer. Latency is resampled continuously, so without
 // a threshold every sample would wake every watcher of every routing peer.
-const routerLatencyNotifyThreshold = 5 * time.Millisecond
+// routerLatencyNotifyThreshold sits above typical cellular jitter. A 5ms bar
+// woke route watchers on noise that the 30s selection dwell would ignore.
+const routerLatencyNotifyThreshold = 100 * time.Millisecond
 
 const wgStatsTTL = time.Second
 
@@ -1704,23 +1706,70 @@ func (d *Status) RefreshWireGuardStats() error {
 	return err
 }
 
-// refreshWireGuardStats updates the cached peer states under the lock and reports whether
-// a fresh handshake marked a peer quantum resistant.
+// PeerListEntry is the peer-list fields the mobile UI reads. It is a copy taken
+// under a short read lock and does not include transfer counters or ICE detail.
+type PeerListEntry struct {
+	IP         string
+	IPv6       string
+	FQDN       string
+	ConnStatus ConnStatus
+}
+
+// PeerListSnapshot copies the fields the peer list displays. It does not walk
+// the WireGuard device and it does not build the strings a single-peer detail
+// view needs.
+func (d *Status) PeerListSnapshot() []PeerListEntry {
+	d.mux.RLock()
+	defer d.mux.RUnlock()
+
+	out := make([]PeerListEntry, 0, len(d.peers)+len(d.offlinePeers))
+	for _, peerState := range d.peers {
+		out = append(out, peerListEntry(peerState))
+	}
+	for _, peerState := range d.offlinePeers {
+		out = append(out, peerListEntry(peerState))
+	}
+	return out
+}
+
+func peerListEntry(peerState State) PeerListEntry {
+	return PeerListEntry{
+		IP:         peerState.IP,
+		IPv6:       peerState.IPv6,
+		FQDN:       peerState.FQDN,
+		ConnStatus: peerState.ConnStatus,
+	}
+}
+
+// refreshWireGuardStats updates the cached peer states and reports whether
+// a fresh handshake marked a peer quantum resistant. The device walk runs
+// without the status lock.
 func (d *Status) refreshWireGuardStats() (bool, error) {
 	d.mux.Lock()
-	defer d.mux.Unlock()
+	iface := d.wgIface
+	refreshed := d.wgStatsRefreshed
+	d.mux.Unlock()
 
-	if d.wgIface == nil {
+	if iface == nil {
 		return false, nil // silently skip if interface not set
 	}
 
-	if !d.wgStatsRefreshed.IsZero() && time.Since(d.wgStatsRefreshed) < wgStatsTTL {
+	if !refreshed.IsZero() && time.Since(refreshed) < wgStatsTTL {
 		return false, nil
 	}
 
-	stats, err := d.wgIface.FullStats()
+	stats, err := iface.FullStats()
 	if err != nil {
 		return false, fmt.Errorf("get wireguard stats: %w", err)
+	}
+
+	d.mux.Lock()
+	defer d.mux.Unlock()
+
+	// The interface was replaced, or another caller already stored a fresher
+	// walk. Drop this result rather than overwrite that one.
+	if d.wgIface != iface || d.wgStatsRefreshed != refreshed {
+		return false, nil
 	}
 
 	marked := false

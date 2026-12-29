@@ -36,6 +36,10 @@ type Client interface {
 	WaitStreamConnected(context.Context)
 	SendToStream(msg *proto.EncryptedMessage) error
 	Send(msg *proto.Message) error
+	// StreamSend writes an offer, answer or candidate on the receive stream.
+	// Unlike Send it does not wait for a unary status. A returned error is
+	// the only signal that the write failed.
+	StreamSend(msg *proto.Message) error
 	SetOnReconnectedListener(func())
 	UpdateAuthToken(token []byte)
 }

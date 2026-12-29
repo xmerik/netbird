@@ -55,16 +55,16 @@ func TestUpdateLatencyNotifiesRouteWatchers(t *testing.T) {
 	t.Cleanup(cancel)
 	sub := status.SubscribeToPeerStateChanges(ctx, key)
 
-	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 40 * time.Millisecond}))
+	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 150 * time.Millisecond}))
 	select {
 	case states := <-sub.Events():
-		assert.Equal(t, 40*time.Millisecond, states[key].Latency, "the notified state should carry the new latency")
+		assert.Equal(t, 150*time.Millisecond, states[key].Latency, "the notified state should carry the new latency")
 	default:
 		t.Fatal("expected a router state notification for the first latency sample")
 	}
 
 	// below routerLatencyNotifyThreshold: recorded, but not worth waking the watchers
-	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 42 * time.Millisecond}))
+	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 180 * time.Millisecond}))
 	select {
 	case <-sub.Events():
 		t.Fatal("a latency change below the threshold should not notify")
@@ -73,27 +73,27 @@ func TestUpdateLatencyNotifiesRouteWatchers(t *testing.T) {
 
 	peerState, err := status.GetPeer(key)
 	require.NoError(t, err)
-	assert.Equal(t, 42*time.Millisecond, peerState.Latency, "the latency should be recorded even without a notification")
+	assert.Equal(t, 180*time.Millisecond, peerState.Latency, "the latency should be recorded even without a notification")
 
-	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 100 * time.Millisecond}))
+	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 300 * time.Millisecond}))
 	select {
 	case states := <-sub.Events():
-		assert.Equal(t, 100*time.Millisecond, states[key].Latency, "a significant latency change should notify")
+		assert.Equal(t, 300*time.Millisecond, states[key].Latency, "a significant latency change should notify")
 	default:
 		t.Fatal("expected a router state notification for a significant latency change")
 	}
 
 	// the noise feeds the switch margin, so a large change in it matters on its
 	// own even when the latency stays put
-	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 100 * time.Millisecond, Noise: 20 * time.Millisecond}))
+	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 300 * time.Millisecond, Noise: 150 * time.Millisecond}))
 	select {
 	case states := <-sub.Events():
-		assert.Equal(t, 20*time.Millisecond, states[key].LatencyNoise, "a significant noise change should notify")
+		assert.Equal(t, 150*time.Millisecond, states[key].LatencyNoise, "a significant noise change should notify")
 	default:
 		t.Fatal("expected a router state notification for a significant noise change")
 	}
 
-	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 100 * time.Millisecond, Noise: 21 * time.Millisecond}))
+	require.NoError(t, status.UpdateLatency(key, LatencySample{Latency: 300 * time.Millisecond, Noise: 200 * time.Millisecond}))
 	select {
 	case <-sub.Events():
 		t.Fatal("a noise change below the threshold should not notify")

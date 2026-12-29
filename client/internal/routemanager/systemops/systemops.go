@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,6 +82,18 @@ type SysOps struct {
 	localSubnetsCache     []*net.IPNet
 	localSubnetsCacheMu   sync.RWMutex
 	localSubnetsCacheTime time.Time
+}
+
+// InstallsUnderlayRoutes reports whether SetupRouting programs host routes
+// from the resolved management, signal and relay addresses. Android, iOS and
+// JS do not: their SetupRouting leaves the underlay routing table alone.
+func (r *SysOps) InstallsUnderlayRoutes() bool {
+	switch runtime.GOOS {
+	case "android", "ios", "js":
+		return false
+	default:
+		return true
+	}
 }
 
 func New(wgInterface wgIface, notifier *notifier.Notifier) *SysOps {

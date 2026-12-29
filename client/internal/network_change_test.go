@@ -9,8 +9,37 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/netbirdio/netbird/client/internal/networkmonitor"
+	"github.com/netbirdio/netbird/client/internal/peerstore"
 	nbnet "github.com/netbirdio/netbird/client/net"
 )
+
+func TestNoteUnderlayLossMarksAfterTheSweep(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	forgot := false
+	var notBefore, until time.Time
+	noteUnderlayLoss(func() { forgot = true }, func(nb, u time.Time) {
+		notBefore, until = nb, u
+	}, now)
+
+	assert.True(t, forgot, "cached STUN mappings must be forgotten")
+	assert.Equal(t, now.Add(relaySweptAfter), notBefore, "peers wait out the sweep before moving to relay")
+	assert.Equal(t, now.Add(controlPlaneRecoveryTimeout), until, "the mark expires with the control-plane budget")
+}
+
+func TestMobileNetworkChangeDoesNotRestartTheEngine(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	restarted := false
+	engine := &Engine{
+		ctx:          ctx,
+		clientCancel: func() { restarted = true },
+		peerStore:    peerstore.NewConnStore(),
+	}
+
+	engine.onMobileNetworkChange()
+	assert.False(t, restarted, "a mobile network change must not cancel the client")
+}
 
 func TestCanHandleWithoutRestart(t *testing.T) {
 	// The light path is available only with advanced routing; legacy routing

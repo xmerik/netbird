@@ -34,7 +34,6 @@ func (n *Notifier) SetListener(listener listener.NetworkChangeListener) {
 
 func (n *Notifier) NotifyRouteChange() {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	n.notifyLocked()
 }
 
@@ -50,8 +49,8 @@ func (n *Notifier) OnNewRoutes(idMap route.HAMap) {
 	}
 
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if !hasRouteDiff(n.currentRoutes, newRoutes) {
+		n.mu.Unlock()
 		return
 	}
 
@@ -71,11 +70,18 @@ func (n *Notifier) EndBatch() {
 	// Not used on Android
 }
 
+func (n *Notifier) Deliver() {}
+
+// notifyLocked delivers the route change without holding n.mu. The caller
+// holds n.mu and this method releases it, so the mobile callback can re-enter
+// CurrentRouteRange.
 func (n *Notifier) notifyLocked() {
-	if n.listener == nil {
+	listener := n.listener
+	n.mu.Unlock()
+	if listener == nil {
 		return
 	}
-	n.listener.OnNetworkChanged("")
+	listener.OnNetworkChanged("")
 }
 
 func (n *Notifier) Close() {

@@ -439,23 +439,48 @@ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan 
 			c.statusRecorder.MarkSignalDisconnected(err)
 		}()
 
-		// with the global Netbird config in hand connect (just a connection, no stream yet) Signal
-		signalClient, err := connectToSignal(engineCtx, loginResp.GetNetbirdConfig(), myPrivateKey, c.authKey(), c.netMgr)
-		if err != nil {
-			log.Error(err)
-			return wrapErr(err)
+		// Dial Signal while the engine config is built and the relay pick runs.
+		// The dial used to sit in front of both, so a slow signal server held
+		// up the relay handshake the first offer has to carry.
+		type signalDial struct {
+			client *signal.GrpcClient
+			err    error
 		}
-		defer func() {
-			err = signalClient.Close()
-			if err != nil {
-				log.Warnf("failed closing Signal service client %v", err)
-			}
+		signalCh := make(chan signalDial, 1)
+		go func() {
+			client, dialErr := connectToSignal(engineCtx, loginResp.GetNetbirdConfig(), myPrivateKey, c.authKey(), c.netMgr)
+			signalCh <- signalDial{client: client, err: dialErr}
 		}()
 
-		signalNotifier := statusRecorderToSignalConnStateNotifier(c.statusRecorder)
-		signalClient.SetConnStateListener(signalNotifier)
-
-		c.statusRecorder.MarkSignalConnected()
+		var signalClient *signal.GrpcClient
+		signalTaken := false
+		defer func() {
+			if !signalTaken {
+				dial := <-signalCh
+				signalClient = dial.client
+			}
+			if signalClient == nil {
+				return
+			}
+			if closeErr := signalClient.Close(); closeErr != nil {
+				log.Warnf("failed closing Signal service client %v", closeErr)
+			}
+		}()
+		takeSignal := func() error {
+			if signalTaken {
+				return nil
+			}
+			signalTaken = true
+			dial := <-signalCh
+			if dial.err != nil {
+				if dial.client != nil {
+					_ = dial.client.Close()
+				}
+				return dial.err
+			}
+			signalClient = dial.client
+			return nil
+		}
 
 		relayURLs, token := parseRelayInfo(loginResp)
 		if override, ok := peer.OverrideRelayURLs(); ok {
@@ -493,10 +518,20 @@ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan 
 				}
 			}
 			log.Infof("connecting to the Relay service(s): %s", strings.Join(relayURLs, ", "))
-			if err = relayManager.Serve(); err != nil {
+			if err = relayManager.ServeAsync(); err != nil {
 				log.Error(err)
 			}
 		}
+
+		if err = takeSignal(); err != nil {
+			log.Error(err)
+			return wrapErr(err)
+		}
+
+		signalNotifier := statusRecorderToSignalConnStateNotifier(c.statusRecorder)
+		signalClient.SetConnStateListener(signalNotifier)
+
+		c.statusRecorder.MarkSignalConnected()
 
 		checks := loginResp.GetChecks()
 

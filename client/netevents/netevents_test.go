@@ -12,6 +12,19 @@ type recorderStub struct{}
 
 func (recorderStub) SetNetworkAvailable(bool) {}
 
+func TestNotifyNetworkChangeInvokesHook(t *testing.T) {
+	m := NewManager(recorderStub{})
+	called := 0
+	m.SetNetworkChangeHook(func() { called++ })
+
+	m.NotifyNetworkChange()
+	assert.Equal(t, 1, called, "a network change must run the registered hook")
+
+	m.SetNetworkChangeHook(nil)
+	m.NotifyNetworkChange()
+	assert.Equal(t, 1, called, "clearing the hook must stop further calls")
+}
+
 func TestWaitSettledAfterOutage(t *testing.T) {
 	const budget = 1500 * time.Millisecond
 	const settleWindow = 200 * time.Millisecond

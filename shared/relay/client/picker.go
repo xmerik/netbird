@@ -35,6 +35,22 @@ type ServerPicker struct {
 	AuthKey           ed25519.PrivateKey
 }
 
+type pickOutcome struct {
+	Session *session
+	Err     error
+}
+
+// StartPick runs Pick on another goroutine and returns the outcome. Serve uses
+// it so a caller can overlap the pick with the rest of connect.
+func (sp *ServerPicker) StartPick(parentCtx context.Context) <-chan pickOutcome {
+	ch := make(chan pickOutcome, 1)
+	go func() {
+		session, err := sp.Pick(parentCtx)
+		ch <- pickOutcome{Session: session, Err: err}
+	}()
+	return ch
+}
+
 func (sp *ServerPicker) Pick(parentCtx context.Context) (*session, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, sp.ConnectionTimeout)
 	defer cancel()

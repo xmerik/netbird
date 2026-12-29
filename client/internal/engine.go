@@ -251,6 +251,9 @@ type Engine struct {
 
 	config    *EngineConfig
 	mobileDep MobileDependency
+	// listenerGate wraps the mobile network listener so sync can apply the
+	// peer map before any OnNetworkChanged callback runs.
+	listenerGate *networkListenerGate
 
 	// netMgr gates the peer reconnection guards on OS-reported network
 	// availability; nil disables gating.
@@ -294,6 +297,9 @@ type Engine struct {
 	latestComponents *types.NetworkMapComponents
 
 	networkMonitor *networkmonitor.NetworkMonitor
+	// mobileRecovery replaces the relay-move watch when the phone flaps
+	// between networks. It never arms the desktop restart safety net.
+	mobileRecovery recoveryWatch
 
 	sshServer      sshServer
 	vncSrv         vncServer
@@ -410,6 +416,8 @@ func NewEngine(
 	// cycle (see Client.run), so the run context is created once here rather
 	// than in Start.
 	ctx, cancel := context.WithCancel(clientCtx)
+	listenerGate := newNetworkListenerGate(mobileDep.NetworkChangeListener)
+	mobileDep.NetworkChangeListener = listenerGate
 	engine := &Engine{
 		clientCtx:          clientCtx,
 		clientCancel:       clientCancel,
@@ -424,6 +432,7 @@ func NewEngine(
 		syncMsgMux:         &sync.Mutex{},
 		config:             config,
 		mobileDep:          mobileDep,
+		listenerGate:       listenerGate,
 		netMgr:             services.NetMgr,
 		STUNs:              []*stun.URI{},
 		TURNs:              []*stun.URI{},
@@ -708,7 +717,15 @@ func (e *Engine) pqModeChanged(conf *mgmProto.PeerConfig) bool {
 // However, they will be established once an event with a list of peers to connect to will be received from Management Service
 func (e *Engine) Start(netbirdConfig *mgmProto.NetbirdConfig, mgmtURL *url.URL) (err error) {
 	e.syncMsgMux.Lock()
-	defer e.syncMsgMux.Unlock()
+	// unlockedForStream is set only across WaitStreamConnected. The failure
+	// path below still runs stopLocked, which requires the lock, so a cancelled
+	// wait reacquires it before returning.
+	unlockedForStream := false
+	defer func() {
+		if !unlockedForStream {
+			e.syncMsgMux.Unlock()
+		}
+	}()
 
 	// The engine is single-use. Reject a duplicate start and a start on an
 	// already-stopped engine (run context cancelled).
@@ -872,14 +889,25 @@ func (e *Engine) Start(netbirdConfig *mgmProto.NetbirdConfig, mgmtURL *url.URL) 
 	e.srWatcher = guard.NewSRWatcher(e.signal, e.relayManager, e.mobileDep.IFaceDiscover, iceCfg)
 	e.srWatcher.Start(e.config.ForceRelay)
 
-	if err = e.receiveSignalEvents(); err != nil {
-		return err
+	e.receiveSignalEvents()
+
+	// The signal dial and the relay pick already overlap connect. Release the
+	// lock while the stream registers so a sync cannot start before it is up,
+	// and so this wait does not freeze every other holder of syncMsgMux.
+	unlockedForStream = true
+	e.syncMsgMux.Unlock()
+	e.signal.WaitStreamConnected(e.ctx)
+	e.syncMsgMux.Lock()
+	unlockedForStream = false
+	if waitErr := e.ctx.Err(); waitErr != nil {
+		return fmt.Errorf("wait for signal stream: %w", waitErr)
 	}
 	e.receiveManagementEvents()
 	e.receiveJobEvents()
 
 	// starting network monitor at the very last to avoid disruptions
 	e.startNetworkMonitor()
+	e.registerMobileNetworkHook()
 
 	// monitor WireGuard interface lifecycle and restart engine on changes
 	e.wgIfaceMonitor = NewWGIfaceMonitor()
@@ -1179,12 +1207,35 @@ func (e *Engine) handleSync(update *mgmProto.SyncResponse) error {
 		log.Infof("sync finished in %s", duration)
 		e.clientMetrics.RecordSyncDuration(e.ctx, duration)
 	}()
+
+	// Hold mobile callbacks until the peer map is installed and the lock is
+	// gone. Flush runs after persist because a deferred flush is registered
+	// first and therefore runs last.
+	if e.listenerGate != nil {
+		e.listenerGate.holdListeners()
+		defer e.listenerGate.flush()
+	}
+
+	shouldPersist, err := e.handleSyncLocked(update)
+	if shouldPersist {
+		done := e.phase("persist")
+		e.persistSyncResponse(update)
+		done()
+	}
+	return err
+}
+
+// handleSyncLocked decodes the sync and applies peer state. It reports whether
+// the response should be written to disk: that matches the previous point of
+// persistence, after the checks succeed and whether or not the map apply does.
+// The caller writes the disk and delivers listeners after this returns.
+func (e *Engine) handleSyncLocked(update *mgmProto.SyncResponse) (bool, error) {
 	e.syncMsgMux.Lock()
 	defer e.syncMsgMux.Unlock()
 
 	// Check context INSIDE lock to ensure atomicity with shutdown
 	if e.ctx.Err() != nil {
-		return e.ctx.Err()
+		return false, e.ctx.Err()
 	}
 
 	e.ApplySessionDeadline(update.GetSessionExpiresAt())
@@ -1201,7 +1252,7 @@ func (e *Engine) handleSync(update *mgmProto.SyncResponse) error {
 	err := e.updateNetbirdConfig(update.GetNetbirdConfig())
 	done()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Decode the network map from either the components envelope or the
@@ -1219,7 +1270,7 @@ func (e *Engine) handleSync(update *mgmProto.SyncResponse) error {
 		// of doing a full reconstruction.
 		envelope := update.GetNetworkMapEnvelope()
 		if envelope == nil {
-			return fmt.Errorf("received a SyncReponse indicating use of components network map, but components are missing")
+			return false, fmt.Errorf("received a SyncReponse indicating use of components network map, but components are missing")
 		}
 
 		localKey := e.config.WgPrivateKey.PublicKey().String()
@@ -1236,7 +1287,7 @@ func (e *Engine) handleSync(update *mgmProto.SyncResponse) error {
 		// step of the sync.
 		result, err := nbnetworkmap.EnvelopeToNetworkMap(e.ctx, envelope, localKey, dnsName, e.config.DisableFirewall)
 		if err != nil {
-			return fmt.Errorf("decode network map envelope: %w", err)
+			return false, fmt.Errorf("decode network map envelope: %w", err)
 		}
 		nm = result.NetworkMap
 		components = result.Components
@@ -1250,17 +1301,16 @@ func (e *Engine) handleSync(update *mgmProto.SyncResponse) error {
 	//   NetworkMap == nil                 -> config-only update (e.g. relay token rotation),
 	//                                        leave the previously applied checks untouched
 	if nm == nil {
-		return nil
+		return false, nil
 	}
 
 	done = e.phase("checks")
 	err = e.updateChecksIfNew(update.Checks)
 	done()
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	done = e.phase("persist")
 	// Only retain the components view when the server sent the envelope
 	// path. A legacy proto.NetworkMap means components == nil; writing it
 	// here would clobber a previously-cached snapshot, breaking the
@@ -1269,17 +1319,16 @@ func (e *Engine) handleSync(update *mgmProto.SyncResponse) error {
 		e.latestComponents = components
 	}
 
-	e.persistSyncResponse(update)
-	done()
-
-	// only apply new changes and ignore old ones
+	// only apply new changes and ignore old ones. Persistence is the caller's
+	// job, after this lock is released, including when the apply fails: the
+	// checks already succeeded, which is when the response used to be stored.
 	if err := e.updateNetworkMap(nm); err != nil {
-		return err
+		return true, err
 	}
 
 	e.statusRecorder.PublishEvent(cProto.SystemEvent_INFO, cProto.SystemEvent_SYSTEM, "Network map updated", "", nil)
 
-	return nil
+	return true, nil
 }
 
 // extractDNSDomainFromFQDN returns the trailing dotted domain part of the
@@ -2259,8 +2308,9 @@ func (e *Engine) createPeerConn(pubKey string, allowedIPs []netip.Prefix, agentV
 	return peerConn, nil
 }
 
-// receiveSignalEvents connects to the Signal Service event stream to negotiate connection with remote peers
-func (e *Engine) receiveSignalEvents() error {
+// receiveSignalEvents connects to the Signal Service event stream to negotiate connection with remote peers.
+// It returns as soon as the receive loop is running. Start waits for the stream separately, without syncMsgMux.
+func (e *Engine) receiveSignalEvents() {
 	e.shutdownWg.Add(1)
 	go func() {
 		defer e.shutdownWg.Done()
@@ -2330,13 +2380,6 @@ func (e *Engine) receiveSignalEvents() error {
 			return
 		}
 	}()
-
-	// todo: consider to remove this blocker. I do not see benefit to block the Start operations
-	e.signal.WaitStreamConnected(e.ctx)
-	if err := e.ctx.Err(); err != nil {
-		return fmt.Errorf("wait for signal stream: %w", err)
-	}
-	return nil
 }
 
 func (e *Engine) parseNATExternalIPMappings() []string {
@@ -2699,6 +2742,18 @@ func (e *Engine) triggerClientRestart() {
 	_ = CtxGetState(e.ctx).Wrap(ErrResetConnection)
 	log.Infof("cancelling client context, engine will be recreated")
 	e.clientCancel()
+}
+
+// registerMobileNetworkHook marks dead P2P peers when Android or iOS reports
+// a network change. Those platforms' monitor Listen returns unsupported, so
+// redialOnUnderlayChange never runs. The hook is installed even when the
+// desktop monitor is disabled. Desktop already marks peers before it calls
+// NotifyNetworkChange, so registering here too would mark them twice.
+func (e *Engine) registerMobileNetworkHook() {
+	if e.netMgr == nil || !mobileUnderlayPlatform() {
+		return
+	}
+	e.netMgr.SetNetworkChangeHook(e.onMobileNetworkChange)
 }
 
 func (e *Engine) startNetworkMonitor() {

@@ -18,6 +18,10 @@ type Notifier struct {
 	currentPrefixes []string
 	listener        listener.NetworkChangeListener
 	batch           prefixBatch
+	// pending is the prefix set EndBatch finished with. Deliver sends it
+	// after the route manager has released its own mutex.
+	pending    []netip.Prefix
+	hasPending bool
 }
 
 func NewNotifier() *Notifier {
@@ -52,22 +56,39 @@ func (n *Notifier) BeginBatch() {
 func (n *Notifier) EndBatch() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if prefixes, ok := n.batch.end(); ok {
-		n.announcePrefixesLocked(prefixes)
+	prefixes, ok := n.batch.end()
+	if !ok {
+		return
 	}
+	n.pending = prefixes
+	n.hasPending = true
+}
+
+// Deliver announces the prefix set EndBatch stored. The route manager calls
+// it after releasing the mutex the mobile callback re-enters.
+func (n *Notifier) Deliver() {
+	n.mu.Lock()
+	if !n.hasPending {
+		n.mu.Unlock()
+		return
+	}
+	prefixes := n.pending
+	n.hasPending = false
+	n.announcePrefixesLocked(prefixes)
 }
 
 func (n *Notifier) OnNewPrefixes(prefixes []netip.Prefix) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if n.batch.hold(prefixes) {
+		n.mu.Unlock()
 		return
 	}
 	n.announcePrefixesLocked(prefixes)
 }
 
 // announcePrefixesLocked hands the listener the sorted prefix set when it differs
-// from the last one announced. Caller holds n.mu.
+// from the last one announced. Caller holds n.mu; this method releases it before
+// the callback so the listener can re-enter the route manager.
 func (n *Notifier) announcePrefixesLocked(prefixes []netip.Prefix) {
 	newNets := make([]string, 0, len(prefixes))
 	for _, prefix := range prefixes {
@@ -76,11 +97,18 @@ func (n *Notifier) announcePrefixesLocked(prefixes []netip.Prefix) {
 	sort.Strings(newNets)
 
 	if slices.Equal(n.currentPrefixes, newNets) {
+		n.mu.Unlock()
 		return
 	}
 	n.currentPrefixes = newNets
-	if n.listener != nil {
-		n.listener.OnNetworkChanged(strings.Join(n.currentPrefixes, ","))
+	listener := n.listener
+	payload := ""
+	if listener != nil {
+		payload = strings.Join(n.currentPrefixes, ",")
+	}
+	n.mu.Unlock()
+	if listener != nil {
+		listener.OnNetworkChanged(payload)
 	}
 }
 

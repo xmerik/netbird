@@ -6,11 +6,18 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
 	"github.com/netbirdio/netbird/version"
 )
+
+// firstOfferRelayWait bounds how long the first offer waits for a relay
+// address. Past the deadline the offer is sent anyway: an empty address makes
+// the remote gather host, srflx and TURN candidates, which is worse than a
+// short wait but better than the 3s guard gap from a dropped offer.
+var firstOfferRelayWait = 750 * time.Millisecond
 
 var (
 	ErrSignalIsNotReady = errors.New("signal is not ready")
@@ -89,6 +96,11 @@ type Handshaker struct {
 	remoteOffersCh chan OfferAnswer
 	// remoteAnswerCh is a channel used to wait for remote credentials answer (confirmation of our offer) to proceed with the connection
 	remoteAnswerCh chan OfferAnswer
+
+	// firstOffer is set by the first sendOffer. Only that offer waits for the relay.
+	firstOffer atomic.Bool
+	// relayReady, when set, replaces the relay worker's transport check.
+	relayReady func() bool
 }
 
 func NewHandshaker(log *log.Entry, config ConnConfig, signaler *Signaler, ice *WorkerICE, relay *WorkerRelay, metricsStages *MetricsStages) *Handshaker {
@@ -128,7 +140,9 @@ func (h *Handshaker) Listen(ctx context.Context) {
 	for {
 		select {
 		case remoteOfferAnswer := <-h.remoteOffersCh:
-			h.handleRemoteOffer(remoteOfferAnswer)
+			if err := h.handleRemoteOffer(remoteOfferAnswer); err != nil {
+				h.log.Errorf("failed to handle remote offer: %s", err)
+			}
 		case remoteOfferAnswer := <-h.remoteAnswerCh:
 			h.handleRemoteAnswer(remoteOfferAnswer)
 		case <-ctx.Done():
@@ -150,36 +164,58 @@ func (h *Handshaker) onSignalReceived(remoteOfferAnswer *OfferAnswer) {
 }
 
 // notifyListeners hands the offer/answer to the relay and ICE workers so they bring the
-// connection up.
+// connection up. The two starts run together. Each Notify/OnNewOffer returns once it
+// has launched its own work: the relay open and ICE gather keep running after that.
 func (h *Handshaker) notifyListeners(remoteOfferAnswer *OfferAnswer) {
+	var wg sync.WaitGroup
 	if h.relayListener != nil {
-		h.relayListener.Notify(remoteOfferAnswer)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.relayListener.Notify(remoteOfferAnswer)
+		}()
 	}
 	if h.iceListener != nil && h.RemoteICESupported() {
-		h.iceListener(remoteOfferAnswer)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.iceListener(remoteOfferAnswer)
+		}()
 	}
+	wg.Wait()
 }
 
-func (h *Handshaker) handleRemoteOffer(remoteOfferAnswer OfferAnswer) {
+func (h *Handshaker) handleRemoteOffer(remoteOfferAnswer OfferAnswer) error {
 	h.log.Infof("received offer, running version %s, remote WireGuard listen port %d, session id: %s, remote ICE supported: %t, relay server: %s, relay IP: %s", remoteOfferAnswer.Version, remoteOfferAnswer.WgListenPort, remoteOfferAnswer.SessionIDString(), remoteOfferAnswer.hasICECredentials(), remoteOfferAnswer.RelaySrvAddress, remoteOfferAnswer.RelaySrvIP)
 	h.onSignalReceived(&remoteOfferAnswer)
 
 	// If we are the controller running the KEM, a responder's offer is handled by
 	// replying with our own KEM offer, not by answering it (see pqControllerReoffer).
 	if h.pqControllerReoffer() {
-		return
+		return nil
 	}
 
-	// Derive+store the KEM PSK (inside sendAnswer's AnswerPayload) BEFORE bringing up the
-	// connection: the relay/ICE workers configure the WG endpoint, which pulls the PSK
-	// for the first handshake. Notifying them first would race the KEM exchange and hand
-	// the first handshake a not-yet-derived key. A failure to signal the answer is
-	// transient (the peer retries), so still bring the local transport up over relay/ICE
-	// instead of aborting the whole setup.
-	if err := h.sendAnswer(&remoteOfferAnswer); err != nil {
-		h.log.Errorf("failed to send remote offer confirmation: %s", err)
-	}
+	// Derive+store the KEM PSK (AnswerPayload) BEFORE bringing up the connection:
+	// the relay/ICE workers configure the WG endpoint, which pulls the PSK for the
+	// first handshake. Notifying them first would race the KEM exchange and hand
+	// the first handshake a not-yet-derived key. The signal write then overlaps
+	// those starts. A failed write is returned so the caller does not drop it;
+	// the stream has no per-message status, and the guard's next offer retries.
+	answer := h.prepareAnswer(&remoteOfferAnswer)
+	h.log.Debugf("sending answer with serial: %s, relay server: %s, relay IP: %s", answer.SessionIDString(), answer.RelaySrvAddress, answer.RelaySrvIP)
+
+	var (
+		wg      sync.WaitGroup
+		sendErr error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sendErr = h.signaler.SignalAnswer(answer, h.config.Key)
+	}()
 	h.notifyListeners(&remoteOfferAnswer)
+	wg.Wait()
+	return sendErr
 }
 
 func (h *Handshaker) handleRemoteAnswer(remoteOfferAnswer OfferAnswer) {
@@ -314,6 +350,7 @@ func (h *Handshaker) sendOffer() error {
 	if !h.signaler.Ready() {
 		return ErrSignalIsNotReady
 	}
+	h.waitForRelayOnFirstOffer()
 
 	offer := h.buildOfferAnswer()
 	if h.config.PQ != nil {
@@ -324,7 +361,41 @@ func (h *Handshaker) sendOffer() error {
 	return h.signaler.SignalOffer(offer, h.config.Key)
 }
 
-func (h *Handshaker) sendAnswer(remoteOffer *OfferAnswer) error {
+// waitForRelayOnFirstOffer holds the first offer until the relay transport is
+// up or firstOfferRelayWait elapses. An offer with an empty relay address
+// makes the remote gather every candidate type. Later offers do not wait.
+// A relay that is not configured is not waited on.
+func (h *Handshaker) waitForRelayOnFirstOffer() {
+	if !h.firstOffer.CompareAndSwap(false, true) {
+		return
+	}
+	var ready func() bool
+	switch {
+	case h.relayReady != nil:
+		ready = h.relayReady
+	case h.relay == nil || !h.relay.RelayIsSupportedLocally():
+		return
+	default:
+		ready = h.relay.IsTransportConnected
+	}
+
+	deadline := time.NewTimer(firstOfferRelayWait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if ready() {
+			return
+		}
+		select {
+		case <-deadline.C:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (h *Handshaker) prepareAnswer(remoteOffer *OfferAnswer) OfferAnswer {
 	answer := h.buildOfferAnswer()
 	if h.config.PQ != nil {
 		var recvOffer []byte
@@ -334,6 +405,11 @@ func (h *Handshaker) sendAnswer(remoteOffer *OfferAnswer) error {
 		}
 		answer.MlkemPayload, answer.MlkemPort = h.config.PQ.AnswerPayload(h.config.Key, recvOffer, remotePort)
 	}
+	return answer
+}
+
+func (h *Handshaker) sendAnswer(remoteOffer *OfferAnswer) error {
+	answer := h.prepareAnswer(remoteOffer)
 	h.log.Debugf("sending answer with serial: %s, relay server: %s, relay IP: %s", answer.SessionIDString(), answer.RelaySrvAddress, answer.RelaySrvIP)
 
 	return h.signaler.SignalAnswer(answer, h.config.Key)

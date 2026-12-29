@@ -115,7 +115,17 @@ type DefaultManager struct {
 	activeRoutes        map[route.HAUniqueID]client.RouteHandler
 	fakeIPManager       *fakeip.Manager
 	dnsForwarderPort    atomic.Uint32
+
+	// installsUnderlayRoutesFn and setupRoutingFn replace the platform sysops
+	// in tests. Production leaves both nil and uses sysOps.
+	installsUnderlayRoutesFn func() bool
+	setupRoutingFn           func(ips []net.IP) error
 }
+
+// resolveHostIPs is the host lookup used while preparing underlay routes.
+// Tests replace it to prove the lookups run in parallel and are skipped when
+// the platform does not install those routes.
+var resolveHostIPs = net.LookupIP
 
 func NewManager(config ManagerConfig) *DefaultManager {
 	mCTX, cancel := context.WithCancel(config.Context)
@@ -156,7 +166,6 @@ func NewManager(config ManagerConfig) *DefaultManager {
 
 func (m *DefaultManager) enableFakeIPRoutes() {
 	m.fakeIPManager = fakeip.NewManager()
-	m.notifier.NotifyRouteChange()
 }
 
 func (m *DefaultManager) setupRefCounters(useNoop bool) {
@@ -245,23 +254,68 @@ func (m *DefaultManager) Init() error {
 		return nil
 	}
 
-	if err := m.sysOps.CleanupRouting(nil, nbnet.AdvancedRouting()); err != nil {
-		log.Warnf("Failed cleaning up routing: %v", err)
+	if m.sysOps != nil {
+		if err := m.sysOps.CleanupRouting(nil, nbnet.AdvancedRouting()); err != nil {
+			log.Warnf("Failed cleaning up routing: %v", err)
+		}
+	}
+
+	// Android, iOS and JS install nothing from these addresses. Resolving
+	// them serially only delays the tunnel coming up.
+	if !m.installsUnderlayRoutes() {
+		if err := m.setupUnderlay(nil); err != nil {
+			return fmt.Errorf("setup routing: %w", err)
+		}
+		log.Info("Routing setup complete")
+		return nil
 	}
 
 	initialAddresses := []string{m.statusRecorder.GetManagementState().URL, m.statusRecorder.GetSignalState().URL}
 	if m.relayMgr != nil {
 		initialAddresses = append(initialAddresses, m.relayMgr.ServerURLs()...)
 	}
+	urls := slices.Clone(initialAddresses)
 
-	ips := resolveURLsToIPs(initialAddresses)
-
-	if err := m.sysOps.SetupRouting(ips, m.stateManager, nbnet.AdvancedRouting()); err != nil {
-		return fmt.Errorf("setup routing: %w", err)
-	}
-
-	log.Info("Routing setup complete")
+	// Desktop still resolves the addresses, in parallel, and does not hold
+	// engine start on host DNS. A failure is logged: the routes appear when
+	// the lookup finishes rather than failing Init.
+	m.shutdownWg.Add(1)
+	go func() {
+		defer m.shutdownWg.Done()
+		if m.ctx.Err() != nil {
+			return
+		}
+		ips := resolveURLsToIPs(urls)
+		if m.ctx.Err() != nil {
+			return
+		}
+		if err := m.setupUnderlay(ips); err != nil {
+			log.Errorf("setup routing: %v", err)
+			return
+		}
+		log.Info("Routing setup complete")
+	}()
 	return nil
+}
+
+func (m *DefaultManager) installsUnderlayRoutes() bool {
+	if m.installsUnderlayRoutesFn != nil {
+		return m.installsUnderlayRoutesFn()
+	}
+	if m.sysOps == nil {
+		return false
+	}
+	return m.sysOps.InstallsUnderlayRoutes()
+}
+
+func (m *DefaultManager) setupUnderlay(ips []net.IP) error {
+	if m.setupRoutingFn != nil {
+		return m.setupRoutingFn(ips)
+	}
+	if m.sysOps == nil {
+		return nil
+	}
+	return m.sysOps.SetupRouting(ips, m.stateManager, nbnet.AdvancedRouting())
 }
 
 func (m *DefaultManager) initSelector() *routeselector.RouteSelector {
@@ -445,13 +499,16 @@ func (m *DefaultManager) UpdateRoutes(
 	}
 
 	m.mux.Lock()
-	defer m.mux.Unlock()
 	m.useNewDNSRoute = useNewDNSRoute
 
 	var merr *multierror.Error
+	var notifyRoutes route.HAMap
+	doNotify := false
+	enabledFakeIP := false
 	if !m.disableClientRoutes {
 		if runtime.GOOS == "android" && useNewDNSRoute && m.fakeIPManager == nil {
 			m.enableFakeIPRoutes()
+			enabledFakeIP = true
 		}
 
 		// Update route selector based on management server's isSelected status
@@ -464,7 +521,11 @@ func (m *DefaultManager) UpdateRoutes(
 		}
 
 		m.updateClientNetworks(updateSerial, filteredClientRoutes)
-		m.notifier.OnNewRoutes(filteredClientRoutes)
+		// Snapshot before releasing the lock. An empty set is still announced:
+		// the listener has to learn that every route went away. The callback
+		// reads CurrentRouteRange, which takes this same mutex.
+		notifyRoutes = maps.Clone(filteredClientRoutes)
+		doNotify = true
 		// A new network map can add or drop route/exit-node candidates without
 		// touching any peer's chosen-route state, so the peer status alone
 		// wouldn't notify SubscribeStatus subscribers. Bump the revision so the
@@ -473,13 +534,20 @@ func (m *DefaultManager) UpdateRoutes(
 	}
 	m.clientRoutes = clientRoutes
 
-	if m.serverRouter == nil {
-		return nberrors.FormatErrorOrNil(merr)
+	if m.serverRouter != nil {
+		if err := m.serverRouter.UpdateRoutes(serverRoutes, useNewDNSRoute); err != nil {
+			merr = multierror.Append(merr, fmt.Errorf("update server routes: %w", err))
+		}
 	}
+	m.mux.Unlock()
 
-	if err := m.serverRouter.UpdateRoutes(serverRoutes, useNewDNSRoute); err != nil {
-		merr = multierror.Append(merr, fmt.Errorf("update server routes: %w", err))
+	if doNotify {
+		m.notifier.OnNewRoutes(notifyRoutes)
 	}
+	if enabledFakeIP {
+		m.notifier.NotifyRouteChange()
+	}
+	m.notifier.Deliver()
 
 	return nberrors.FormatErrorOrNil(merr)
 }
@@ -574,11 +642,8 @@ func (m *DefaultManager) GetClientRoutesWithNetID() map[route.NetID][]*route.Rou
 // TriggerSelection triggers the selection of routes, stopping deselected watchers and starting newly selected ones
 func (m *DefaultManager) TriggerSelection(networks route.HAMap) {
 	m.mux.Lock()
-	defer m.mux.Unlock()
 
 	networks = m.routeSelector.FilterSelectedExitNodes(networks)
-
-	m.notifier.OnNewRoutes(networks)
 
 	if err := m.updateSystemRoutes(networks); err != nil {
 		log.Errorf("failed to update system routes during selection: %v", err)
@@ -624,6 +689,10 @@ func (m *DefaultManager) TriggerSelection(networks route.HAMap) {
 	// A selection change flips Network.selected without altering the candidate
 	// set, so bump the revision to push the new state to the UI.
 	m.statusRecorder.BumpNetworksRevision()
+	m.mux.Unlock()
+
+	m.notifier.OnNewRoutes(networks)
+	m.notifier.Deliver()
 }
 
 // stopObsoleteClients stops the client network watcher for the networks that are not in the new list
@@ -716,21 +785,33 @@ func isRouteSupported(route *route.Route) bool {
 }
 
 // resolveURLsToIPs takes a slice of URLs, resolves them to IP addresses and returns a slice of IPs.
+// Lookups for distinct hosts run together.
 func resolveURLsToIPs(urls []string) []net.IP {
-	var ips []net.IP
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		ips []net.IP
+	)
 	for _, rawurl := range urls {
-		u, err := url.Parse(rawurl)
-		if err != nil {
-			log.Errorf("Failed to parse url %s: %v", rawurl, err)
-			continue
-		}
-		ipAddrs, err := net.LookupIP(u.Hostname())
-		if err != nil {
-			log.Errorf("Failed to resolve host %s: %v", u.Hostname(), err)
-			continue
-		}
-		ips = append(ips, ipAddrs...)
+		wg.Add(1)
+		go func(rawurl string) {
+			defer wg.Done()
+			u, err := url.Parse(rawurl)
+			if err != nil {
+				log.Errorf("Failed to parse url %s: %v", rawurl, err)
+				return
+			}
+			ipAddrs, err := resolveHostIPs(u.Hostname())
+			if err != nil {
+				log.Errorf("Failed to resolve host %s: %v", u.Hostname(), err)
+				return
+			}
+			mu.Lock()
+			ips = append(ips, ipAddrs...)
+			mu.Unlock()
+		}(rawurl)
 	}
+	wg.Wait()
 	return ips
 }
 

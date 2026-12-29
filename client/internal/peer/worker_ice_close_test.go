@@ -31,6 +31,7 @@ func (stubSignalClient) IsHealthy() bool                                        
 func (stubSignalClient) WaitStreamConnected(context.Context)                        {}
 func (stubSignalClient) SendToStream(*sProto.EncryptedMessage) error                { return nil }
 func (stubSignalClient) Send(*sProto.Message) error                                 { return nil }
+func (stubSignalClient) StreamSend(*sProto.Message) error                           { return nil }
 func (stubSignalClient) SetOnReconnectedListener(func())                            {}
 func (stubSignalClient) UpdateAuthToken([]byte)                                     {}
 
