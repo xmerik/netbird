@@ -64,15 +64,67 @@ func TestLocalResolver_WarmsLazyPeerOnResolve(t *testing.T) {
 	act := &recordingActivator{}
 	resolver.SetPeerActivator(act)
 
+	start := time.Now()
 	resp := serveA(t, resolver, name)
+	require.Less(t, time.Since(start), 200*time.Millisecond, "the answer must not wait out the warmup budget")
 	require.NotNil(t, resp, "resolver must answer")
 	require.NotEmpty(t, resp.Answer, "answer must carry the A records")
+
+	require.Eventually(t, func() bool {
+		act.mu.Lock()
+		defer act.mu.Unlock()
+		return act.called
+	}, time.Second, 5*time.Millisecond)
 
 	act.mu.Lock()
 	defer act.mu.Unlock()
 	assert.True(t, act.called, "activator must be invoked for a multi-record service-zone answer")
 	assert.Contains(t, act.addrs, netip.MustParseAddr("100.64.0.7"), "activator must receive the first peer IP")
 	assert.Contains(t, act.addrs, netip.MustParseAddr("100.64.0.8"), "activator must receive the second peer IP")
+}
+
+func TestLocalResolver_WarmupDoesNotBlockOnSlowActivator(t *testing.T) {
+	const name = "svc.proxy.netbird.cloud."
+	recs := []nbdns.SimpleRecord{
+		{Name: name, Type: 1, Class: nbdns.DefaultClass, TTL: 300, RData: "100.64.0.7"},
+		{Name: name, Type: 1, Class: nbdns.DefaultClass, TTL: 300, RData: "100.64.0.8"},
+	}
+	resolver := NewResolver()
+	defer resolver.cancel()
+	serviceZone(t, resolver, "proxy.netbird.cloud", recs...)
+	resolver.warmupTimeout = 2 * time.Second
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	act := &blockingActivator{started: started, release: release}
+	resolver.SetPeerActivator(act)
+	defer close(release)
+
+	start := time.Now()
+	resp := serveA(t, resolver, name)
+	elapsed := time.Since(start)
+	require.NotNil(t, resp)
+	require.Less(t, elapsed, 200*time.Millisecond, "ServeDNS must return while the activator is still blocked")
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("activator was not started in the background")
+	}
+}
+
+type blockingActivator struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingActivator) ActivatePeersByIP(ctx context.Context, _ []netip.Addr) {
+	b.once.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+	}
 }
 
 func TestLocalResolver_NoWarmupForSingleRecord(t *testing.T) {

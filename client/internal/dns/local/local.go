@@ -607,9 +607,14 @@ func (d *Resolver) warmLazyPeers(question dns.Question, records []dns.RR) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(d.ctx, d.warmupTimeout)
-	defer cancel()
-	activator.ActivatePeersByIP(ctx, addrs)
+	// A cold handshake is longer than the per-query budget, so waiting here
+	// burned the whole timeout and still returned early. Wake the peers on
+	// the resolver's own context and answer now. The single-address path
+	// returned above, and an already-connected peer is a no-op inside the
+	// activator. The goroutine must not use a context that is cancelled
+	// when this function returns.
+	addrsCopy := slices.Clone(addrs)
+	go activator.ActivatePeersByIP(d.ctx, addrsCopy)
 }
 
 // extractRecordAddr returns the IP address carried by an A or AAAA record.
