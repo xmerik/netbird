@@ -252,6 +252,9 @@ func NewDefaultServerPermanentUpstream(
 	ds := newDefaultServer(ctx, wgInterface, NewServiceViaMemory(wgInterface), statusRecorder, nil, disableSys)
 
 	ds.hostsDNSHolder.set(hostsDnsList)
+	// The first sync can install domain routes before Android calls
+	// OnUpdatedHostDNSServer again. Publish the list the engine was given.
+	SetProcessHostResolvers(hostsDnsList)
 	ds.permanent = true
 	ds.currentConfig = dnsConfigToHostDNSConfig(config, ds.service.RuntimeIP(), ds.service.RuntimePort())
 	ds.searchDomainNotifier = newNotifier(ds.searchDomains())
@@ -556,6 +559,7 @@ func (s *DefaultServer) disableDNS() (retErr error) {
 // takes s.mux to serialize against host manager swaps in Initialize/enableDNS.
 func (s *DefaultServer) OnUpdatedHostDNSServer(hostsDnsList []netip.AddrPort) {
 	s.hostsDNSHolder.set(hostsDnsList)
+	SetProcessHostResolvers(hostsDnsList)
 	log.Debugf("update host DNS settings: %+v", hostsDnsList)
 
 	s.mux.Lock()
@@ -681,6 +685,19 @@ func (s *DefaultServer) UpdateServerConfig(domains dnsconfig.ServerDomains) erro
 	return nil
 }
 
+// publishRouteDNSSplit records which names the tunnel DNS owns so domain
+// routes can send public names to the pre-VPN resolvers instead.
+func (s *DefaultServer) publishRouteDNSSplit() {
+	zones := make([]string, 0, len(s.currentConfig.Domains))
+	for _, d := range s.currentConfig.Domains {
+		if d.Disabled {
+			continue
+		}
+		zones = append(zones, d.Domain)
+	}
+	SetProcessTunnelZones(zones, s.currentConfig.RouteAll)
+}
+
 func (s *DefaultServer) applyConfiguration(update nbdns.Config) error {
 	// is the service should be Disabled, we stop the listener or fake resolver
 	if update.ServiceEnable {
@@ -715,6 +732,8 @@ func (s *DefaultServer) applyConfiguration(update nbdns.Config) error {
 			"Learn more at: https://docs.netbird.io/how-to/manage-dns-in-your-network#local-resolver")
 		s.currentConfig.RouteAll = false
 	}
+
+	s.publishRouteDNSSplit()
 
 	// Always apply host config for management updates, regardless of batch mode
 	s.applyHostConfig()

@@ -2,6 +2,7 @@ package dynamic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -30,6 +31,11 @@ const (
 
 	addAllowedIP = "add allowed IP %s: %w"
 )
+
+// errSkipTunnelFallback means the name was resolved, or failed, on the
+// pre-VPN resolvers. The system resolver must not be tried next: once this
+// process is the VPN DNS, that lookup waits out UpstreamTimeout.
+var errSkipTunnelFallback = errors.New("resolved outside the tunnel")
 
 type domainMap map[domain.Domain][]netip.Prefix
 
@@ -226,13 +232,13 @@ func (r *Route) resolve(ctx context.Context, results chan resolveResult) {
 			defer wg.Done()
 
 			ips, err := r.getIPsFromResolver(ctx, domain)
-			if err != nil {
+			if err != nil && !errors.Is(err, errSkipTunnelFallback) {
 				log.Tracef("Failed to resolve domain %s with private resolver: %v", domain.SafeString(), err)
 				ips, err = lookupHostIPs(ctx, domain)
-				if err != nil {
-					results <- resolveResult{domain: domain, err: fmt.Errorf("resolve d %s: %w", domain.SafeString(), err)}
-					return
-				}
+			}
+			if err != nil {
+				results <- resolveResult{domain: domain, err: fmt.Errorf("resolve d %s: %w", domain.SafeString(), err)}
+				return
 			}
 
 			for _, ip := range ips {
@@ -365,7 +371,11 @@ func determinePrefixChanges(oldPrefixes, newPrefixes []netip.Prefix) (toAdd, toR
 }
 
 // lookupHostIPs resolves d via the system resolver, honoring ctx cancellation.
-func lookupHostIPs(ctx context.Context, d domain.Domain) ([]net.IP, error) {
+// Tests replace it. Production uses the process resolver, which is the tunnel
+// DNS once the VPN is up.
+var lookupHostIPs = defaultLookupHostIPs
+
+func defaultLookupHostIPs(ctx context.Context, d domain.Domain) ([]net.IP, error) {
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, d.PunycodeString())
 	if err != nil {
 		return nil, err
