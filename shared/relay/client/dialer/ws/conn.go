@@ -11,6 +11,7 @@ import (
 	"github.com/coder/websocket"
 	log "github.com/sirupsen/logrus"
 
+	netErr "github.com/netbirdio/netbird/shared/relay/client/dialer/net"
 	"github.com/netbirdio/netbird/shared/relay/messages"
 )
 
@@ -54,6 +55,11 @@ func (c *Conn) Protocol() string {
 // MaxMessageSize returns the largest message a single Write carries.
 func (c *Conn) MaxMessageSize() int {
 	return messages.MaxMessageSize
+}
+
+// ReadOwned reports that a websocket frame is only available through Read.
+func (c *Conn) ReadOwned(context.Context) ([]byte, error) {
+	return nil, netErr.ErrOwnedReadUnavailable
 }
 
 func (c *Conn) Read(ctx context.Context, b []byte) (n int, err error) {

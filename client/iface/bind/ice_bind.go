@@ -20,6 +20,7 @@ import (
 	"github.com/netbirdio/netbird/client/iface/wgaddr"
 	"github.com/netbirdio/netbird/client/iface/wgbackend"
 	nbnet "github.com/netbirdio/netbird/client/net"
+	"github.com/netbirdio/netbird/shared/relay/messages"
 )
 
 const (
@@ -214,12 +215,63 @@ func (b *ICEBind) Send(bufs [][]byte, ep wgbackend.Endpoint) error {
 		return b.StdNetBind.Send(bufs, ep)
 	}
 
+	if rw, ok := conn.(interface{ WriteReserved([]byte) (int, error) }); ok {
+		for _, buf := range bufs {
+			frame, release := reserveTransportFrame(buf)
+			_, err := rw.WriteReserved(frame)
+			release()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	for _, buf := range bufs {
 		if _, err := conn.Write(buf); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// transportFramePool copies a payload only when the caller's buffer has no
+// room for the relay header. WireGuard send buffers almost always do.
+var transportFramePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
+}
+
+// reserveTransportFrame places payload at offset TransportHeaderLen so the
+// relay write can stamp the header without copying the ciphertext. When the
+// buffer is already that large, the payload is slid forward inside it.
+// Otherwise one pooled copy is made. release returns a pooled buffer.
+func reserveTransportFrame(payload []byte) (frame []byte, release func()) {
+	hdr := messages.TransportHeaderLen
+	need := len(payload) + hdr
+	if cap(payload) >= need {
+		frame = payload[:need]
+		copy(frame[hdr:], payload)
+		return frame, func() {}
+	}
+
+	p := transportFramePool.Get().(*[]byte)
+	b := *p
+	if cap(b) < need {
+		fresh := make([]byte, need)
+		copy(fresh[hdr:], payload)
+		*p = b[:0]
+		transportFramePool.Put(p)
+		return fresh, func() {}
+	}
+	b = b[:need]
+	copy(b[hdr:], payload)
+	return b, func() {
+		*p = b[:0]
+		transportFramePool.Put(p)
+	}
 }
 
 func (s *ICEBind) createReceiverFn(pc wgbackend.BatchReader, conn *net.UDPConn, rxOffload bool, msgsPool *sync.Pool) wgbackend.ReceiveFunc {

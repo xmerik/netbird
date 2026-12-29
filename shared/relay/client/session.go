@@ -127,36 +127,31 @@ func (s *session) HasConns() bool {
 }
 
 func (s *session) ReadLoop() {
-	var (
-		errExit error
-		n       int
-	)
+	var errExit error
+	ownedOK := true
 	for {
-		bufPtr := s.client.bufPool.Get().(*[]byte)
-		buf := *bufPtr
-		n, errExit = s.conn.Read(context.Background(), buf)
-		if errExit != nil {
+		buf, bufPtr, err := s.readNext(&ownedOK)
+		if err != nil {
+			errExit = err
 			s.log.Infof("start to Relay read loop exit")
 			if !s.stopping() {
 				s.log.Errorf("failed to read message from relay server: %s", errExit)
 			}
-			s.client.bufPool.Put(bufPtr)
+			s.releaseReadBuf(bufPtr)
 			break
 		}
 
-		buf = buf[:n]
-
-		err := messages.ValidateConnectionVersion(buf, s.encoder.Version())
+		err = messages.ValidateConnectionVersion(buf, s.encoder.Version())
 		if err != nil {
 			s.log.Errorf("failed to validate protocol version: %s", err)
-			s.client.bufPool.Put(bufPtr)
+			s.releaseReadBuf(bufPtr)
 			continue
 		}
 
 		msgType, err := messages.DetermineServerMessageType(buf)
 		if err != nil {
 			s.log.Errorf("failed to determine message type: %s", err)
-			s.client.bufPool.Put(bufPtr)
+			s.releaseReadBuf(bufPtr)
 			continue
 		}
 
@@ -173,6 +168,38 @@ func (s *session) ReadLoop() {
 	s.stateSubscription.Cleanup()
 	s.log.Infof("relay connection closed")
 	close(s.done)
+}
+
+// readNext returns the next relay message. A QUIC datagram is returned as
+// the buffer quic-go already allocated, so the pool copy is skipped. bufPtr
+// is nil in that case. Other transports are copied into a pool buffer.
+func (s *session) readNext(ownedOK *bool) (buf []byte, bufPtr *[]byte, err error) {
+	if *ownedOK {
+		buf, err = s.conn.ReadOwned(context.Background())
+		if err == nil {
+			return buf, nil, nil
+		}
+		if !errors.Is(err, netErr.ErrOwnedReadUnavailable) {
+			return nil, nil, err
+		}
+		*ownedOK = false
+	}
+
+	bufPtr = s.client.bufPool.Get().(*[]byte)
+	buf = *bufPtr
+	n, err := s.conn.Read(context.Background(), buf)
+	if err != nil {
+		s.releaseReadBuf(bufPtr)
+		return nil, nil, err
+	}
+	return buf[:n], bufPtr, nil
+}
+
+func (s *session) releaseReadBuf(bufPtr *[]byte) {
+	if bufPtr == nil {
+		return
+	}
+	s.client.bufPool.Put(bufPtr)
 }
 
 func (s *session) ListenForStopEvents(ctx context.Context) {
@@ -221,20 +248,20 @@ func (s *session) handleMsg(msgType messages.MsgType, buf []byte, bufPtr *[]byte
 	switch msgType {
 	case messages.MsgTypeHealthCheck:
 		s.handleHealthCheck()
-		s.client.bufPool.Put(bufPtr)
+		s.releaseReadBuf(bufPtr)
 	case messages.MsgTypeTransport:
 		return s.handleTransportMsg(buf, bufPtr)
 	case messages.MsgTypePeersOnline:
 		s.handlePeersOnlineMsg(buf)
-		s.client.bufPool.Put(bufPtr)
+		s.releaseReadBuf(bufPtr)
 		return true
 	case messages.MsgTypePeersWentOffline:
 		s.handlePeersWentOfflineMsg(buf)
-		s.client.bufPool.Put(bufPtr)
+		s.releaseReadBuf(bufPtr)
 		return true
 	case messages.MsgTypeClose:
 		s.log.Debugf("relay connection close by server")
-		s.client.bufPool.Put(bufPtr)
+		s.releaseReadBuf(bufPtr)
 		return false
 	}
 
@@ -259,14 +286,14 @@ func (s *session) handleTransportMsg(buf []byte, bufPtr *[]byte) bool {
 			s.log.Errorf("failed to parse transport message: %v", err)
 		}
 
-		s.client.bufPool.Put(bufPtr)
+		s.releaseReadBuf(bufPtr)
 		return true
 	}
 
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
-		s.client.bufPool.Put(bufPtr)
+		s.releaseReadBuf(bufPtr)
 		return false
 	}
 	container, ok := s.conns[*peerID]
@@ -279,7 +306,7 @@ func (s *session) handleTransportMsg(buf []byte, bufPtr *[]byte) bool {
 		}
 		if !s.earlyMsgs.put(*peerID, msg) {
 			s.log.Warnf("failed to buffer early message for peer: %s", peerID.String())
-			s.client.bufPool.Put(bufPtr)
+			s.releaseReadBuf(bufPtr)
 		} else {
 			s.log.Debugf("buffered early transport message for peer: %s", peerID.String())
 		}
@@ -295,15 +322,11 @@ func (s *session) handleTransportMsg(buf []byte, bufPtr *[]byte) bool {
 }
 
 func (s *session) writeTo(containerRef *connContainer, dstID messages.PeerID, payload []byte) (int, error) {
-	s.mu.RLock()
-	current, ok := s.conns[dstID]
-	s.mu.RUnlock()
-	if !ok {
-		return 0, net.ErrClosed
+	if err := containerRef.waitForInboundRoom(); err != nil {
+		return 0, err
 	}
-
-	if current != containerRef {
-		return 0, net.ErrClosed
+	if err := s.peerReady(containerRef, dstID); err != nil {
+		return 0, err
 	}
 
 	bufPtr := s.client.writeBufPool.Get().(*[]byte)
@@ -319,14 +342,53 @@ func (s *session) writeTo(containerRef *connContainer, dstID messages.PeerID, pa
 	*bufPtr = msg[:0]
 	s.client.writeBufPool.Put(bufPtr)
 	if err != nil {
-		if errors.Is(err, netErr.ErrDatagramTooLarge) {
-			s.onDatagramTooLarge(err)
-		} else {
-			s.log.Errorf("failed to write transport message: %s", err)
-		}
-		return 0, err
+		return 0, s.writeErr(err)
 	}
 	return len(payload), nil
+}
+
+// writeReserved stamps the relay header onto a frame that already reserves
+// TransportHeaderLen bytes in front of the ciphertext. The payload is not copied.
+func (s *session) writeReserved(containerRef *connContainer, dstID messages.PeerID, frame []byte) (int, error) {
+	if err := containerRef.waitForInboundRoom(); err != nil {
+		return 0, err
+	}
+	if err := s.peerReady(containerRef, dstID); err != nil {
+		return 0, err
+	}
+	if len(frame) < messages.TransportHeaderLen {
+		return 0, messages.ErrInvalidMessageLength
+	}
+
+	payload := frame[messages.TransportHeaderLen:]
+	msg, err := messages.MarshalTransportMsgTo(frame[:0], s.encoder.Version(), dstID, payload)
+	if err != nil {
+		s.log.Errorf("failed to marshal transport message: %s", err)
+		return 0, err
+	}
+	if _, err = s.conn.Write(msg); err != nil {
+		return 0, s.writeErr(err)
+	}
+	return len(payload), nil
+}
+
+func (s *session) peerReady(containerRef *connContainer, dstID messages.PeerID) error {
+	s.mu.RLock()
+	current, ok := s.conns[dstID]
+	s.mu.RUnlock()
+	if !ok || current != containerRef {
+		return net.ErrClosed
+	}
+	return nil
+}
+
+func (s *session) writeErr(err error) error {
+	if errors.Is(err, netErr.ErrDatagramTooLarge) {
+		s.onDatagramTooLarge(err)
+	} else {
+		s.log.Errorf("failed to write transport message: %s", err)
+	}
+	return err
 }
 
 // onDatagramTooLarge reacts to a datagram rejected as too large for the path.
