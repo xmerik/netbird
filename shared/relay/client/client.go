@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -24,8 +25,21 @@ import (
 const (
 	bufferSize            = 8820
 	serverResponseTimeout = 8 * time.Second
-	connChannelSize       = 100
+	// connChannelSize is the per-peer queue of relay payloads waiting for
+	// WireGuard. It is large enough that a short receive stall does not
+	// overflow; anything past it is parked, not freed.
+	connChannelSize = 1024
+	// inboundOverflowHighWater is how many parked payloads the WireGuard
+	// send path will tolerate before it waits. The relay read loop never
+	// waits on this queue.
+	inboundOverflowHighWater = 1024
 )
+
+// reservedWriters maps a relayed Conn to the session write that stamps a
+// frame whose payload already sits at TransportHeaderLen. conn.go is not
+// the place for that binding: the method lives here and the map keeps the
+// Conn struct unchanged.
+var reservedWriters sync.Map // *Conn -> func([]byte) (int, error)
 
 var (
 	ErrConnAlreadyExists = fmt.Errorf("connection already exists")
@@ -67,10 +81,9 @@ type Msg struct {
 }
 
 func (m *Msg) Free() {
-	if m.bufPool == nil || m.bufPtr == nil {
-		return
+	if m.bufPool != nil && m.bufPtr != nil {
+		m.bufPool.Put(m.bufPtr)
 	}
-	m.bufPool.Put(m.bufPtr)
 	m.bufPtr = nil
 	m.Payload = nil
 }
@@ -85,6 +98,14 @@ type connContainer struct {
 	closed      bool // flag to check if channel is closed
 	ctx         context.Context
 	cancel      context.CancelCauseFunc
+
+	// overflow holds transport messages that did not fit in messages.
+	// The read loop appends and returns. A drainer moves them onto messages.
+	overflow   []Msg
+	overflowMu sync.Mutex
+	room       sync.Cond
+	pending    atomic.Bool
+	drainDone  chan struct{}
 }
 
 func newConnContainer(log *log.Entry, s *session, peerID messages.PeerID, instanceURL *RelayAddr) *connContainer {
@@ -97,17 +118,23 @@ func newConnContainer(log *log.Entry, s *session, peerID messages.PeerID, instan
 		ctx:         ctx,
 	}
 	cc := &connContainer{
-		log:      log,
-		conn:     cn,
-		messages: msgChan,
-		ctx:      ctx,
-		cancel:   cancel,
+		log:       log,
+		conn:      cn,
+		messages:  msgChan,
+		ctx:       ctx,
+		cancel:    cancel,
+		drainDone: make(chan struct{}),
 	}
+	cc.room.L = &cc.overflowMu
+	go cc.drainOverflow()
 
 	// bind conn to the session
 	cn.writeFn = func(dstID messages.PeerID, payload []byte) (int, error) {
 		return s.writeTo(cc, dstID, payload)
 	}
+	reservedWriters.Store(cn, func(frame []byte) (int, error) {
+		return s.writeReserved(cc, peerID, frame)
+	})
 	cn.closeFn = func(dstID messages.PeerID) error {
 		return s.closeConn(cc, dstID)
 	}
@@ -121,36 +148,130 @@ func (cc *connContainer) writeMsg(msg Msg) {
 	cc.msgChanLock.Lock()
 	defer cc.msgChanLock.Unlock()
 
-	if cc.closed {
+	if cc.closed || cc.ctx.Err() != nil {
 		msg.Free()
+		return
+	}
+
+	cc.overflowMu.Lock()
+	defer cc.overflowMu.Unlock()
+	// A packet already waiting, or one the drainer has popped but not yet
+	// sent, must stay behind it. Sending straight to the channel here would
+	// reorder the flow.
+	if cc.pending.Load() || len(cc.overflow) > 0 {
+		cc.overflow = append(cc.overflow, msg)
+		cc.room.Broadcast()
 		return
 	}
 
 	select {
 	case cc.messages <- msg:
-	case <-cc.ctx.Done():
-		msg.Free()
 	default:
-		msg.Free()
+		cc.overflow = append(cc.overflow, msg)
+		cc.room.Broadcast()
+	}
+}
+
+// waitForInboundRoom blocks the WireGuard send path while parked inbound
+// payloads are past the high water mark. The relay read loop does not call this.
+func (cc *connContainer) waitForInboundRoom() error {
+	cc.overflowMu.Lock()
+	defer cc.overflowMu.Unlock()
+	for len(cc.overflow) >= inboundOverflowHighWater {
+		if cc.ctx.Err() != nil {
+			return context.Cause(cc.ctx)
+		}
+		cc.room.Wait()
+	}
+	if cc.ctx.Err() != nil {
+		return context.Cause(cc.ctx)
+	}
+	return nil
+}
+
+// drainOverflow moves parked messages onto the receive channel. It never
+// frees a transport message because the channel is full; that only happens
+// when the connection is going away.
+func (cc *connContainer) drainOverflow() {
+	defer close(cc.drainDone)
+	for {
+		cc.overflowMu.Lock()
+		for len(cc.overflow) == 0 && cc.ctx.Err() == nil {
+			cc.room.Wait()
+		}
+		if cc.ctx.Err() != nil {
+			cc.room.Broadcast()
+			cc.overflowMu.Unlock()
+			return
+		}
+		msg := cc.overflow[0]
+		cc.overflow[0] = Msg{}
+		cc.overflow = cc.overflow[1:]
+		if len(cc.overflow) == 0 {
+			cc.overflow = nil
+		}
+		cc.pending.Store(true)
+		cc.room.Broadcast()
+		cc.overflowMu.Unlock()
+
+		select {
+		case cc.messages <- msg:
+			cc.pending.Store(false)
+		case <-cc.ctx.Done():
+			cc.pending.Store(false)
+			msg.Free()
+			return
+		}
 	}
 }
 
 func (cc *connContainer) close(cause error) {
 	cc.cancel(cause)
 
+	cc.overflowMu.Lock()
+	cc.room.Broadcast()
+	cc.overflowMu.Unlock()
+	if cc.drainDone != nil {
+		<-cc.drainDone
+	}
+
+	// msgChanLock is taken before overflowMu, the same order as writeMsg.
 	cc.msgChanLock.Lock()
 	defer cc.msgChanLock.Unlock()
 
 	if cc.closed {
 		return
 	}
-
 	cc.closed = true
+
+	cc.overflowMu.Lock()
+	for i := range cc.overflow {
+		cc.overflow[i].Free()
+		cc.overflow[i] = Msg{}
+	}
+	cc.overflow = nil
+	cc.room.Broadcast()
+	cc.overflowMu.Unlock()
+
 	close(cc.messages)
 
 	for msg := range cc.messages {
 		msg.Free()
 	}
+	if cc.conn != nil {
+		reservedWriters.Delete(cc.conn)
+	}
+}
+
+// WriteReserved stamps a transport header onto a frame whose ciphertext
+// already begins at TransportHeaderLen, then writes that frame. The payload
+// bytes are not copied.
+func (c *Conn) WriteReserved(frame []byte) (int, error) {
+	fn, ok := reservedWriters.Load(c)
+	if !ok {
+		return 0, net.ErrClosed
+	}
+	return fn.(func([]byte) (int, error))(frame)
 }
 
 // NetEvents is the OS network event view the relay consumes: availability

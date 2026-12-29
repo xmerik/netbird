@@ -68,6 +68,12 @@ const (
 	headerSizeTransport      = peerIDSize
 	offsetTransportID        = sizeOfProtoHeader
 	headerTotalSizeTransport = sizeOfProtoHeader + headerSizeTransport
+
+	// TransportHeaderLen is the bytes in front of a transport payload.
+	// Every protocol version uses this size: the version byte, the message
+	// type, then the peer ID. MarshalTransportMsgTo writes byte(version)
+	// into the first byte.
+	TransportHeaderLen = headerTotalSizeTransport
 )
 
 var (
@@ -482,11 +488,32 @@ func MarshalTransportMsgTo(dst []byte, version ProtocolVersion, peerID PeerID, p
 	} else {
 		dst = dst[:need]
 	}
+	// The payload already occupies the bytes after the header, so stamp
+	// the header and leave the ciphertext where it is.
+	if len(payload) > 0 && &dst[headerTotalSizeTransport] == &payload[0] {
+		if err := StampTransportHeader(dst, version, peerID); err != nil {
+			return nil, err
+		}
+		return dst, nil
+	}
 	dst[0] = byte(version)
 	dst[1] = byte(MsgTypeTransport)
 	copy(dst[sizeOfProtoHeader:], peerID[:])
 	copy(dst[headerTotalSizeTransport:], payload)
 	return dst, nil
+}
+
+// StampTransportHeader writes the transport header into the front of frame.
+// The bytes at frame[TransportHeaderLen:] are not copied or modified.
+// version is written as a single byte, the same way MarshalTransportMsgTo does.
+func StampTransportHeader(frame []byte, version ProtocolVersion, peerID PeerID) error {
+	if len(frame) < headerTotalSizeTransport {
+		return ErrInvalidMessageLength
+	}
+	frame[0] = byte(version)
+	frame[1] = byte(MsgTypeTransport)
+	copy(frame[sizeOfProtoHeader:headerTotalSizeTransport], peerID[:])
+	return nil
 }
 
 // UnmarshalTransportMsg extracts the peerID and the payload from the transport message.

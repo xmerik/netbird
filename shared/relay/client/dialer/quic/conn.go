@@ -83,6 +83,19 @@ func (c *Conn) Read(ctx context.Context, b []byte) (int, error) {
 	return n, nil
 }
 
+// ReadOwned returns the QUIC datagram buffer without copying it. A control
+// stream does not expose that buffer, so the caller falls back to Read.
+func (c *Conn) ReadOwned(ctx context.Context) ([]byte, error) {
+	if c.ctrl != nil {
+		return nil, netErr.ErrOwnedReadUnavailable
+	}
+	dgram, err := c.session.ReceiveDatagram(ctx)
+	if err != nil {
+		return nil, c.remoteCloseErrHandling(err)
+	}
+	return dgram, nil
+}
+
 // Write sends transport and health check messages as datagrams. With a control
 // stream every other message goes on the stream.
 func (c *Conn) Write(b []byte) (int, error) {

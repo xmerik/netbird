@@ -9,4 +9,9 @@ var (
 	// QUIC datagram size the path to the relay can carry. The relay client
 	// treats it as a signal to fall back to a non-datagram transport.
 	ErrDatagramTooLarge = errors.New("datagram frame too large")
+
+	// ErrOwnedReadUnavailable is returned by ReadOwned when the transport
+	// cannot hand the caller its own message buffer. The caller should Read
+	// into a pool buffer instead.
+	ErrOwnedReadUnavailable = errors.New("owned read unavailable")
 )

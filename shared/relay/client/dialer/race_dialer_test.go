@@ -73,6 +73,10 @@ func (m *MockConn) CloseGracefully(context.Context) error {
 	return nil
 }
 
+func (m *MockConn) ReadOwned(context.Context) ([]byte, error) {
+	return nil, errors.New("owned read unavailable")
+}
+
 func TestRaceDialEmptyDialers(t *testing.T) {
 	logger := logrus.NewEntry(logrus.New())
 	serverURL := "test.server.com"

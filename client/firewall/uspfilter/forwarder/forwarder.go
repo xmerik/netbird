@@ -63,6 +63,11 @@ type Forwarder struct {
 	hasRawICMPAccess   bool
 	hasRawICMPv6Access bool
 	pingSemaphore      chan struct{}
+
+	// routes is the UDP splice table. It is created on the first forwarded
+	// datagram so a Forwarder literal in tests does not start a goroutine.
+	routesOnce sync.Once
+	routes     *udpRoutes
 }
 
 func New(iface IFace, logger *nblog.Logger, flowLogger nftypes.FlowLogger, netstack bool, mtu uint16) (*Forwarder, error) {
@@ -385,6 +390,9 @@ func (f *Forwarder) handleICMPDirect(payload []byte) bool {
 // Stop gracefully shuts down the forwarder
 func (f *Forwarder) Stop() {
 	f.cancel()
+	if f.routes != nil {
+		f.routes.stop()
+	}
 
 	if f.udpForwarder != nil {
 		f.udpForwarder.Stop()
