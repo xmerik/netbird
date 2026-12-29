@@ -30,7 +30,10 @@ func (s *Signaler) SignalAnswer(offer OfferAnswer, remoteKey string) error {
 }
 
 func (s *Signaler) SignalICECandidate(candidate ice.Candidate, remoteKey string) error {
-	return s.signal.StreamSend(&sProto.Message{
+	// The signal server only forwards the unary Send RPC. ConnectStream is
+	// the receive side: the server never Recv's on it, so a stream write is
+	// dropped and the peer stays at Connecting.
+	return s.signal.Send(&sProto.Message{
 		Key:       s.wgPrivateKey.PublicKey().String(),
 		RemoteKey: remoteKey,
 		Body: &sProto.Body{
@@ -73,11 +76,7 @@ func (s *Signaler) signalOfferAnswer(offerAnswer OfferAnswer, remoteKey string, 
 		return err
 	}
 
-	if err = s.signal.StreamSend(msg); err != nil {
-		return err
-	}
-
-	return nil
+	return s.signal.Send(msg)
 }
 
 func (s *Signaler) SignalIdle(remoteKey string) error {
