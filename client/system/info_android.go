@@ -6,11 +6,57 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 
 	"github.com/netbirdio/netbird/version"
 )
+
+// staticAndroidInfo is the getprop and uname output. It does not change for
+// the life of the process, so GetInfo reads it once instead of forking on
+// every login. Network addresses, the device name, and the UI version are
+// not part of it: those can change between calls.
+type staticAndroidInfo struct {
+	kernel        string
+	kernelVersion string
+	osVersion     string
+	serial        string
+	product       string
+	manufacturer  string
+}
+
+var (
+	androidStaticOnce sync.Once
+	androidStatic     staticAndroidInfo
+)
+
+func cachedStaticAndroidInfo() staticAndroidInfo {
+	androidStaticOnce.Do(func() {
+		androidStatic = loadStaticAndroidInfo()
+	})
+	return androidStatic
+}
+
+func loadStaticAndroidInfo() staticAndroidInfo {
+	kernel := "android"
+	osInfo := uname()
+	if len(osInfo) == 2 {
+		kernel = osInfo[1]
+	}
+	var kernelVersion string
+	if len(osInfo) > 2 {
+		kernelVersion = osInfo[2]
+	}
+	return staticAndroidInfo{
+		kernel:        kernel,
+		kernelVersion: kernelVersion,
+		osVersion:     osVersion(),
+		serial:        serial(),
+		product:       productModel(),
+		manufacturer:  productManufacturer(),
+	}
+}
 
 // UpdateStaticInfoAsync is a no-op on Android as there is no static info to update
 func UpdateStaticInfoAsync() {
@@ -19,16 +65,7 @@ func UpdateStaticInfoAsync() {
 
 // GetInfo retrieves and parses the system information
 func GetInfo(ctx context.Context) *Info {
-	kernel := "android"
-	osInfo := uname()
-	if len(osInfo) == 2 {
-		kernel = osInfo[1]
-	}
-
-	var kernelVersion string
-	if len(osInfo) > 2 {
-		kernelVersion = osInfo[2]
-	}
+	static := cachedStaticAndroidInfo()
 
 	addrs, err := networkAddresses()
 	if err != nil {
@@ -37,19 +74,19 @@ func GetInfo(ctx context.Context) *Info {
 
 	gio := &Info{
 		GoOS:               runtime.GOOS,
-		Kernel:             kernel,
+		Kernel:             static.kernel,
 		Platform:           "unknown",
 		OS:                 "Android",
-		OSVersion:          osVersion(),
+		OSVersion:          static.osVersion,
 		Hostname:           extractDeviceName(ctx, "android"),
 		CPUs:               runtime.NumCPU(),
 		NetbirdVersion:     version.NetbirdVersion(),
 		UIVersion:          extractUIVersion(ctx),
-		KernelVersion:      kernelVersion,
+		KernelVersion:      static.kernelVersion,
 		NetworkAddresses:   addrs,
-		SystemSerialNumber: serial(),
-		SystemProductName:  productModel(),
-		SystemManufacturer: productManufacturer(),
+		SystemSerialNumber: static.serial,
+		SystemProductName:  static.product,
+		SystemManufacturer: static.manufacturer,
 	}
 
 	return gio
