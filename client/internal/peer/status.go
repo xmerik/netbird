@@ -507,7 +507,12 @@ func (d *Status) UpdatePeerState(receivedState State) error {
 	if notifyRouter {
 		d.dispatchRouterPeers(receivedState.PubKey, routerSnapshot, true)
 	}
-	d.notifyStateChange()
+	// ConnStatus is the connection state the UI reads. An update that did not
+	// change it used to wake subscribers anyway, and the Android listener
+	// pulls status again on every wake.
+	if notifyList {
+		d.notifyStateChange()
+	}
 	return nil
 }
 
@@ -627,7 +632,11 @@ func (d *Status) UpdatePeerICEState(receivedState State) error {
 	if notifyRouter {
 		d.dispatchRouterPeers(receivedState.PubKey, routerSnapshot, true)
 	}
-	d.notifyStateChange()
+	// Candidate type and endpoint strings are stored for the next snapshot.
+	// They are not a connection-state change, so they do not wake subscribers.
+	if notifyRouter {
+		d.notifyStateChange()
+	}
 	return nil
 }
 
@@ -664,7 +673,9 @@ func (d *Status) UpdatePeerRelayedState(receivedState State) error {
 	if notifyRouter {
 		d.dispatchRouterPeers(receivedState.PubKey, routerSnapshot, true)
 	}
-	d.notifyStateChange()
+	if notifyRouter {
+		d.notifyStateChange()
+	}
 	return nil
 }
 
@@ -700,7 +711,9 @@ func (d *Status) UpdatePeerRelayedStateToDisconnected(receivedState State) error
 	if notifyRouter {
 		d.dispatchRouterPeers(receivedState.PubKey, routerSnapshot, true)
 	}
-	d.notifyStateChange()
+	if notifyRouter {
+		d.notifyStateChange()
+	}
 	return nil
 }
 
@@ -740,7 +753,9 @@ func (d *Status) UpdatePeerICEStateToDisconnected(receivedState State) error {
 	if notifyRouter {
 		d.dispatchRouterPeers(receivedState.PubKey, routerSnapshot, true)
 	}
-	d.notifyStateChange()
+	if notifyRouter {
+		d.notifyStateChange()
+	}
 	return nil
 }
 

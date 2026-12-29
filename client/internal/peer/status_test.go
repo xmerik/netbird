@@ -555,6 +555,60 @@ func TestMarkServerStateDoesNotNotifyWhenUnchanged(t *testing.T) {
 	assert.False(t, notified(ch), "redundant disconnect should not notify")
 }
 
+func TestICECandidateChangeDoesNotWakeWhenConnStatusUnchanged(t *testing.T) {
+	status := NewRecorder("https://mgm")
+	require.NoError(t, status.AddPeer("peer", "peer.fqdn", "100.64.0.2", ""))
+	_, ch := status.SubscribeToStateChanges()
+
+	err := status.UpdatePeerICEState(State{
+		PubKey:                    "peer",
+		ConnStatus:                StatusConnected,
+		LocalIceCandidateType:     "host",
+		LocalIceCandidateEndpoint: "1.2.3.4:1234",
+	})
+	require.NoError(t, err)
+	require.True(t, notified(ch), "a connection-state change wakes subscribers")
+
+	err = status.UpdatePeerICEState(State{
+		PubKey:                     "peer",
+		ConnStatus:                 StatusConnected,
+		LocalIceCandidateType:      "relay",
+		LocalIceCandidateEndpoint:  "9.9.9.9:9999",
+		RemoteIceCandidateType:     "host",
+		RemoteIceCandidateEndpoint: "8.8.8.8:8888",
+	})
+	require.NoError(t, err)
+	assert.False(t, notified(ch), "ICE candidate strings alone must not wake subscribers")
+
+	peer, err := status.GetPeer("peer")
+	require.NoError(t, err)
+	assert.Equal(t, "9.9.9.9:9999", peer.LocalIceCandidateEndpoint)
+
+	err = status.UpdatePeerRelayedState(State{
+		PubKey:             "peer",
+		ConnStatus:         StatusConnected,
+		Relayed:            true,
+		RelayServerAddress: "relay-a",
+	})
+	require.NoError(t, err)
+	require.True(t, notified(ch), "switching to a relayed path is a connection-state change")
+
+	err = status.UpdatePeerRelayedState(State{
+		PubKey:             "peer",
+		ConnStatus:         StatusConnected,
+		Relayed:            true,
+		RelayServerAddress: "relay-b",
+	})
+	require.NoError(t, err)
+	assert.False(t, notified(ch), "a relay server address alone must not wake subscribers")
+
+	// The session label and the deadline still wake, independent of peer ICE strings.
+	status.NotifyStateChange()
+	require.True(t, notified(ch), "the session label still wakes subscribers")
+	status.SetSessionExpiresAt(time.Now().Add(time.Hour))
+	require.True(t, notified(ch), "the session deadline still wakes subscribers")
+}
+
 func TestActiveRoutePeers(t *testing.T) {
 	status := NewRecorder("https://mgm")
 	netA := route.HAUniqueID("net-a-10.0.0.0/24")
