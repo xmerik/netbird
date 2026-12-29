@@ -83,6 +83,7 @@ import (
 	"github.com/netbirdio/netbird/util"
 	"github.com/netbirdio/netbird/util/capture"
 	"github.com/netbirdio/netbird/version"
+	gproto "google.golang.org/protobuf/proto"
 )
 
 // PeerConnectionTimeoutMax is a timeout of an initial connection attempt to a remote peer.
@@ -376,6 +377,11 @@ type Engine struct {
 	exposeManager *expose.Manager
 
 	sessionWatcher sessionDeadlineWatcher
+
+	// earlySignals keeps the latest offer, answer, or candidate that arrived
+	// before the peer was in the store. One slot per key. Guarded by syncMsgMux,
+	// the same lock receiveSignalEvents and reconcile hold.
+	earlySignals map[string]*sProto.Message
 }
 
 // sessionDeadlineWatcher is the engine-facing surface of the SSO session
@@ -603,31 +609,21 @@ func waitWithContext(ctx context.Context, wg *sync.WaitGroup) error {
 	}
 }
 
-// startRosenpassManager brings up Rosenpass when it is enabled and ML-KEM (which takes
-// precedence) is not, since the two post-quantum mechanisms are mutually exclusive.
-func (e *Engine) startRosenpassManager(publicKey wgtypes.Key) error {
-	if e.config.RosenpassEnabled && e.pqMode.Enabled() {
-		log.Warnf("rosenpass and ML-KEM post-quantum are mutually exclusive; ML-KEM is enabled, so rosenpass is disabled")
-	}
-	if !e.config.RosenpassEnabled || e.pqMode.Enabled() {
+// startRosenpassManager used to bring up Classic McEliece when Rosenpass was
+// enabled and ML-KEM was not. The flag is still the user's switch and the
+// default config leaves it off. When it is on and ML-KEM was not already
+// requested, Start has raised pqMode and startPQKEMManager runs that exchange
+// instead. This does not construct a Rosenpass manager and does not turn the
+// flag on.
+func (e *Engine) startRosenpassManager(_ wgtypes.Key) error {
+	if !e.config.RosenpassEnabled {
 		return nil
 	}
-
-	log.Infof("rosenpass is enabled")
-	if e.config.RosenpassPermissive {
-		log.Infof("running rosenpass in permissive mode")
-	} else {
-		log.Infof("running rosenpass in strict mode")
+	if e.localPQMode().Enabled() || e.config.PQMLKEMFloor.Enabled() {
+		log.Warnf("rosenpass and ML-KEM post-quantum are mutually exclusive; ML-KEM is enabled, so rosenpass is disabled")
+		return nil
 	}
-
-	var err error
-	e.rpManager, err = rosenpass.NewManager(e.config.PreSharedKey, e.config.WgIfaceName, publicKey)
-	if err != nil {
-		return fmt.Errorf("create rosenpass manager: %w", err)
-	}
-	if err := e.rpManager.Run(); err != nil {
-		return fmt.Errorf("run rosenpass manager: %w", err)
-	}
+	log.Infof("rosenpass flag is on; using ML-KEM in %s mode", e.pqMode)
 	return nil
 }
 
@@ -705,10 +701,33 @@ func (e *Engine) localPQMode() pqkem.Mode {
 	return pqkem.ModeOf(e.config.MLKEMEnabled, e.config.MLKEMStrict)
 }
 
+// rosenpassPQMode is the ML-KEM mode a Rosenpass flag asks for. The flag off
+// contributes nothing, so a default config stays off.
+func (e *Engine) rosenpassPQMode() pqkem.Mode {
+	if e.config == nil || !e.config.RosenpassEnabled {
+		return pqkem.ModeOff
+	}
+	if e.config.RosenpassPermissive {
+		return pqkem.ModePermissive
+	}
+	return pqkem.ModeStrict
+}
+
+// effectivePQMode is the mode Start runs. An explicit ML-KEM setting or a
+// Management floor wins. Rosenpass maps onto ML-KEM only when those are off,
+// so a later PeerConfig does not look like a mode change and restart the engine.
+func (e *Engine) effectivePQMode(floor pqkem.Mode) pqkem.Mode {
+	mode := pqkem.EffectiveMode(e.localPQMode(), floor)
+	if mode.Enabled() {
+		return mode
+	}
+	return e.rosenpassPQMode()
+}
+
 // pqModeChanged reports whether a PeerConfig's floor changes the mode the engine runs,
 // which needs a restart: the exchange, its transport and every conn depend on it.
 func (e *Engine) pqModeChanged(conf *mgmProto.PeerConfig) bool {
-	mode := pqkem.EffectiveMode(e.localPQMode(), pqFloorFromProto(conf.GetPqMlkemMode()))
+	mode := e.effectivePQMode(pqFloorFromProto(conf.GetPqMlkemMode()))
 	return mode != e.pqMode
 }
 
@@ -769,7 +788,7 @@ func (e *Engine) Start(netbirdConfig *mgmProto.NetbirdConfig, mgmtURL *url.URL) 
 	publicKey := e.config.WgPrivateKey.PublicKey()
 	e.flowManager = netflow.NewManager(e.wgInterface, publicKey[:], e.statusRecorder)
 
-	e.pqMode = pqkem.EffectiveMode(e.localPQMode(), e.config.PQMLKEMFloor)
+	e.pqMode = e.effectivePQMode(e.config.PQMLKEMFloor)
 	e.statusRecorder.UpdateMLKEM(e.pqMode.Enabled(), e.pqMode.Strict())
 
 	if err := e.startRosenpassManager(publicKey); err != nil {
@@ -1116,6 +1135,7 @@ func (e *Engine) removeAllPeers() error {
 			return err
 		}
 	}
+	e.earlySignals = nil
 	return nil
 }
 
@@ -1124,6 +1144,7 @@ func (e *Engine) removePeer(peerKey string) error {
 	log.Debugf("removing peer from engine %s", peerKey)
 
 	e.connMgr.RemovePeerConn(peerKey)
+	e.dropEarlySignal(peerKey)
 
 	e.forgetPQPeer(peerKey)
 
@@ -1955,6 +1976,9 @@ func (e *Engine) reconcilePeers(networkMap *mgmProto.NetworkMap) ([]*mgmProto.Re
 			remotePeers = append(remotePeers, p)
 		}
 	}
+	// A newer sync that drops a peer also drops the offer held for it. Keys
+	// still in this list stay until addNewPeer delivers them.
+	defer e.dropStaleEarlySignals(remotePeers)
 
 	// VNC auth: always sync, including nil so cleared auth on the management
 	// side is applied locally, and so it isn't skipped on the RemotePeersIsEmpty
@@ -2197,6 +2221,9 @@ func (e *Engine) addNewPeer(peerConfig *mgmProto.RemotePeerConfig) error {
 	peerKey := peerConfig.GetWgPubKey()
 	peerIPs := make([]netip.Prefix, 0, len(peerConfig.GetAllowedIps()))
 	if _, ok := e.peerStore.PeerConn(peerKey); ok {
+		// The live path already delivers to a peer that exists. Drop a slot
+		// left from before it was added so the map cannot grow.
+		e.dropEarlySignal(peerKey)
 		return nil
 	}
 
@@ -2233,6 +2260,7 @@ func (e *Engine) addNewPeer(peerConfig *mgmProto.RemotePeerConfig) error {
 		return fmt.Errorf("peer already exists: %s", peerKey)
 	}
 
+	e.deliverEarlySignal(peerKey, conn)
 	return nil
 }
 
@@ -2335,42 +2363,19 @@ func (e *Engine) receiveSignalEvents() {
 
 			conn, ok := e.peerStore.PeerConn(msg.Key)
 			if !ok {
-				return fmt.Errorf("wrongly addressed message %s", msg.Key)
+				switch msg.GetBody().GetType() {
+				case sProto.Body_OFFER, sProto.Body_ANSWER, sProto.Body_CANDIDATE:
+					// The peer may arrive in the sync that is holding this lock.
+					// Keep one slot and let addNewPeer deliver it. Anything else
+					// for an unknown key is still a stream error.
+					e.holdEarlySignal(msg)
+					return nil
+				default:
+					return fmt.Errorf("wrongly addressed message %s", msg.Key)
+				}
 			}
 
-			msgType := msg.GetBody().GetType()
-			if msgType != sProto.Body_GO_IDLE {
-				e.connMgr.ActivatePeer(e.ctx, conn)
-			}
-
-			switch msg.GetBody().Type {
-			case sProto.Body_OFFER, sProto.Body_ANSWER:
-				offerAnswer, err := convertToOfferAnswer(msg)
-				if err != nil {
-					return err
-				}
-
-				log.Debugf("receiveMSG: took %s to get lock for peer %s with session id %s", gotLock, msg.Key, offerAnswer.SessionID)
-
-				if msg.Body.Type == sProto.Body_OFFER {
-					conn.OnRemoteOffer(*offerAnswer)
-				} else {
-					conn.OnRemoteAnswer(*offerAnswer)
-				}
-			case sProto.Body_CANDIDATE:
-				candidate, err := ice.UnmarshalCandidate(msg.GetBody().Payload)
-				if err != nil {
-					log.Errorf("failed on parsing remote candidate %s -> %s", candidate, err)
-					return err
-				}
-
-				go conn.OnRemoteCandidate(candidate, e.routeManager.GetClientRoutes())
-			case sProto.Body_MODE:
-			case sProto.Body_GO_IDLE:
-				e.connMgr.DeactivatePeer(conn)
-			}
-
-			return nil
+			return e.handlePeerSignal(conn, msg, gotLock)
 		})
 		if err != nil {
 			// happens if signal is unavailable for a long time.
@@ -2380,6 +2385,99 @@ func (e *Engine) receiveSignalEvents() {
 			return
 		}
 	}()
+}
+
+// handlePeerSignal applies one signal message to a peer that is already in
+// the store. Offer, answer, and candidate handling matches the previous
+// receive loop, including activating the peer unless the message is GO_IDLE.
+func (e *Engine) handlePeerSignal(conn *peer.Conn, msg *sProto.Message, gotLock time.Duration) error {
+	msgType := msg.GetBody().GetType()
+	if msgType != sProto.Body_GO_IDLE {
+		e.connMgr.ActivatePeer(e.ctx, conn)
+	}
+
+	switch msg.GetBody().Type {
+	case sProto.Body_OFFER, sProto.Body_ANSWER:
+		offerAnswer, err := convertToOfferAnswer(msg)
+		if err != nil {
+			return err
+		}
+
+		log.Debugf("receiveMSG: took %s to get lock for peer %s with session id %s", gotLock, msg.Key, offerAnswer.SessionID)
+
+		if msg.Body.Type == sProto.Body_OFFER {
+			conn.OnRemoteOffer(*offerAnswer)
+		} else {
+			conn.OnRemoteAnswer(*offerAnswer)
+		}
+	case sProto.Body_CANDIDATE:
+		candidate, err := ice.UnmarshalCandidate(msg.GetBody().Payload)
+		if err != nil {
+			log.Errorf("failed on parsing remote candidate %s -> %s", candidate, err)
+			return err
+		}
+
+		go conn.OnRemoteCandidate(candidate, e.routeManager.GetClientRoutes())
+	case sProto.Body_MODE:
+	case sProto.Body_GO_IDLE:
+		e.connMgr.DeactivatePeer(conn)
+	}
+
+	return nil
+}
+
+// holdEarlySignal stores the newest offer, answer, or candidate for a peer
+// that is not in the store yet. One slot per key: a newer message replaces
+// the older one. The proto is cloned because the gRPC buffer may be reused.
+func (e *Engine) holdEarlySignal(msg *sProto.Message) {
+	if msg == nil || msg.Key == "" {
+		return
+	}
+	if e.earlySignals == nil {
+		e.earlySignals = make(map[string]*sProto.Message)
+	}
+	cloned, ok := gproto.Clone(msg).(*sProto.Message)
+	if !ok || cloned == nil {
+		return
+	}
+	e.earlySignals[msg.Key] = cloned
+}
+
+func (e *Engine) dropEarlySignal(peerKey string) {
+	delete(e.earlySignals, peerKey)
+}
+
+// dropStaleEarlySignals drops slots whose peers are not in the latest sync.
+// A peer that is still in the list keeps its slot until addNewPeer delivers it.
+func (e *Engine) dropStaleEarlySignals(peers []*mgmProto.RemotePeerConfig) {
+	if len(e.earlySignals) == 0 {
+		return
+	}
+	keep := make(map[string]struct{}, len(peers))
+	for _, p := range peers {
+		keep[p.GetWgPubKey()] = struct{}{}
+	}
+	for key := range e.earlySignals {
+		if _, ok := keep[key]; !ok {
+			delete(e.earlySignals, key)
+		}
+	}
+}
+
+// deliverEarlySignal hands the held message to a peer that just joined the
+// store. A bad payload is logged and dropped; it must not fail the add.
+func (e *Engine) deliverEarlySignal(peerKey string, conn *peer.Conn) {
+	if len(e.earlySignals) == 0 || conn == nil {
+		return
+	}
+	msg := e.earlySignals[peerKey]
+	if msg == nil {
+		return
+	}
+	delete(e.earlySignals, peerKey)
+	if err := e.handlePeerSignal(conn, msg, 0); err != nil {
+		log.Warnf("deliver early signal for peer %s: %v", peerKey, err)
+	}
 }
 
 func (e *Engine) parseNATExternalIPMappings() []string {
