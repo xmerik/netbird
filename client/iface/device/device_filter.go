@@ -141,9 +141,12 @@ func (d *FilteredDevice) Write(bufs [][]byte, offset int) (int, error) {
 		return d.deviceWrite(bufs, offset)
 	}
 
-	filteredBufs := make([][]byte, 0, len(bufs))
+	// Compact kept packets to the front of the caller's slice. WireGuard
+	// discards bufs after Write, so the entries may move. A nil slice would
+	// not match the empty batch the device is given when every packet drops.
+	kept := 0
 	dropped := 0
-	for _, buf := range bufs {
+	for i, buf := range bufs {
 		if tap != nil && (*tap)(buf[offset:]) {
 			dropped++
 			continue
@@ -152,10 +155,13 @@ func (d *FilteredDevice) Write(bufs [][]byte, offset int) (int, error) {
 			dropped++
 			continue
 		}
-		filteredBufs = append(filteredBufs, buf)
+		if kept != i {
+			bufs[kept] = buf
+		}
+		kept++
 	}
 
-	n, err := d.deviceWrite(filteredBufs, offset)
+	n, err := d.deviceWrite(bufs[:kept], offset)
 	if err != nil {
 		return n, err
 	}
